@@ -17,7 +17,7 @@
 > 9. **词库超限自动分割**：导入超过 200 万词的文本词库时，自动切成多个词库继续导入（分片的词库 id 带片号，不会和旧版整包导入的库撞车，中途失败会清理本次已装分片）；剪贴板导入上限 512MB，备份包按堆大小动态封顶（最高 512MB）。
 > 10. **CI 与发版（本 fork 的操作手册）**：
 >     - **单测**：`Full Test Suite`（`test.yml`）只有一个 `workflow_dispatch`，**push 到 `main` 不会自动跑**。Actions 里没多出新 run 不等于通过，不能拿“没生成 run”当绿灯；要验证就去 Actions 页点 `Run workflow`，或命令行 `gh workflow run test.yml --repo alone06101/CyIME`。
->     - **出包**：`build-apk.yml` 也是手动触发。**填 `v<上游版本>-fork.N` 才会创建 Release** 并挂上 5 个 ABI 的正式签名 APK；**留空只上传 artifact**，适合只验证能不能编译、不想发版的时候。
+>     - **出包**：`build-apk.yml` 也是手动触发。**填 `v<上游版本>-fork.N` 才会创建 Release** 并挂上 5 个正式签名 APK（4 个 ABI + universal 通用包）；**留空只上传 artifact**，适合只验证能不能编译、不想发版的时候。
 >     - **自动跑的只有 `build.yml`**（Build and Test APK，push 触发）：内容是单测 + debug APK + 插件 XIPK。单测绿时它就是绿的；之前那一串红是 `ClipboardGroupRenderTest`（实例单例残留、`text:` 成员被异步清理）、`T9GlideInputTest`（5s 超时太短）、`ToolInfoPanelRenderTest`（堆不够 OOM）三个渲染用例修之前的旧记录，不是本 fork 的回归信号。
 >     - `build-apk.yml` 的 release 构建带 `-x :app:prepareOfflineTranslateLibraries`，跳过上游已 404 的离线翻译库任务，所以它能编过而上游原始命令不一定；代价是**正式包里不含离线翻译库**。
 >     - **失败怎么定位**：`Run Unit Tests` 会把 gradle 输出 `tee` 到 `/tmp/unit-tests.log`，失败时再用 `::error::` 把 `e: file` / `error:` / `FAILED` 行写成 check-run annotation。查错用 `/commits/<sha>/check-runs` 拿 id，再读 `/check-runs/<id>/annotations`，不需要去拉 Azure blob 上的完整日志（部分网络环境拉到就 TLS 断开，例如本机 chroot 里 `productionresultssa*.blob.core.windows.net` 直接 EOF）。
