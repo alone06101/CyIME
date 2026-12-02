@@ -24,7 +24,9 @@
 >     - **单测内存**：`app/build.gradle.kts` 里固定 `maxHeapSize = 2g`、`maxParallelForks = 1`。曾经开过 3g，在 7GB 的 runner 上容易被宿主 OOM-kill，症状是 `test-results` 目录为空、反而看不到真正的编译错。
 >     - **同步上游**：`sync-upstream.yml` 每天 UTC 02:30 检查 `Cyletix/CyIME`，上游无新提交就直接跳过（不建分支、不开 PR）；GitHub 的定时任务实际会比 cron 晚几个小时排队，属正常。
 >
-> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.15.107-fork.11`（包含备份白名单与恢复清单、万象回滚、WebDAV 流式上传与文件名白名单、词库分片 id 修复等审查修正）。
+> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.15.109-fork.1`（同步上游 1.15.109 / versionCode 20261553 + 整句模型 v10d；沿用备份白名单与恢复清单、万象回滚、WebDAV 流式上传与文件名白名单、词库分片 id 修复等审查修正）。
+>
+> **上游 1.15.109 起的行为变更**：`nu`、`lu` 不再出「女」「绿」，按拼音规则改用 `nv`、`lv`（nv 女 / lv 绿 / nvsheng 女生）。以前拿 nu、lu 打这两个字的习惯要改。
 
 **CyIME** 是 Cyletix 开发的 Android 输入法，基于 [Rime](https://rime.im/) 引擎，fork自Xime。中文拼音九键双拼五笔笔画仓颉注音英日西俄法德意越，离线语音手写拍照OCR识别，另有给听障人士用的实时字幕。
 
@@ -43,11 +45,12 @@
 
 要求 Android 9.0（API 28）及以上，安装包只有 ARM64。如有32位要求可以另提，不会为每个版本都打包32位安装包。
 
-1. 在 此GitHub页面的[Releases](https://github.com/Cyletix/CyIME/releases) 或[魔搭社区](https://www.modelscope.cn/models/Cyletix/cyime-model/files)（国内，`app/<版本>/` 文件夹）下载安装包，两个包源码相同，区别只是带不带离线模型：
-   - **轻量版** `CyIME-<版本>-arm64-v8a.apk`：不带语音、手写、联想等模型，需要时在「扩展 › 模型」下载。
-   - **完整版** `CyIME-<版本>-full-arm64-v8a.apk`：内置 SenseVoice 语音、手写、声纹、联想模型和九键词组模型，装上就能离线用。边说边出字的 Paraformer 不内置，需要时在应用里下载。
-2. 安装后在系统设置里启用 **CyIME**，并把它设为当前输入法。
-3. 以后在「设置 › 关于 › 检查更新」更新，会下载和现在同一种（轻量／完整）的安装包交给系统安装，国内先从魔搭下载。
+1. 下载本 fork 的正式签名包：[本仓库 Releases](https://github.com/alone06101/CyIME/releases)。每个 ABI 一个包（arm64-v8a、armeabi-v7a、x86、x86_64）。签名与上游官方不同：已装官方版要先卸载再装；本 fork 各版本之间可正常覆盖升级。
+   - **轻量版** `CyIME-<版本>-arm64-v8a.apk`：不带语音、手写、联想等模型，需要时在「扩展 › 模型」下载。本 fork 发布的就是这一种。
+   - 正式包构建时跳过离线翻译库（上游对应的下载任务已 404），需要翻译请在应用内下载或联网使用。
+2. 想要**完整版**（内置 SenseVoice 语音、手写、声纹、联想模型和九键词组模型，装上就能离线用），去上游 [Cyletix/CyIME Releases](https://github.com/Cyletix/CyIME/releases) 或[魔搭社区](https://www.modelscope.cn/models/Cyletix/cyime-model/files)（国内，`app/<版本>/` 文件夹）下载 `CyIME-<版本>-full-arm64-v8a.apk`；两个发行包源码相同，区别只是带不带离线模型。边说边出字的 Paraformer 不内置，需要时在应用里下载。
+3. 安装后在系统设置里启用 **CyIME**，并把它设为当前输入法。
+4. 以后在「设置 › 关于 › 检查更新」更新，会下载和现在同一种（轻量／完整）的安装包交给系统安装，国内先从魔搭下载。
 
 <details>
 <summary>安装失败、谷歌开发者验证、从旧版迁移</summary>

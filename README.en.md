@@ -19,7 +19,8 @@
 
 Requires Android 9.0 (API 28) or later. Packages are ARM64 only.
 
-1. Download from [Releases](https://github.com/Cyletix/CyIME/releases) or [ModelScope](https://www.modelscope.cn/models/Cyletix/cyime-model/files) (mainland China, `app/<version>/` folder). Both packages are built from the same source and differ only in the bundled offline models:
+1. **This fork**: download the signed packages from [this fork's Releases](https://github.com/alone06101/CyIME/releases) (one APK per ABI: arm64-v8a, armeabi-v7a, x86, x86_64). The signature differs from upstream, so uninstall the official build first; upgrades between this fork's own versions work normally. Fork builds are the **lite** edition and skip the offline translation library (upstream's download task now returns 404), so download that in-app or use online translation.
+   **Full edition** (bundled SenseVoice voice, handwriting, speaker, prediction and 9-key phrase models): get it from upstream [Cyletix/CyIME Releases](https://github.com/Cyletix/CyIME/releases) or [ModelScope](https://www.modelscope.cn/models/Cyletix/cyime-model/files) (mainland China, `app/<version>/` folder). Both editions share the same source and differ only in the bundled offline models:
    - **Lite** `CyIME-<version>-arm64-v8a.apk`: no voice, handwriting or prediction models; download them in "Extensions › Models" when needed.
    - **Full** `CyIME-<version>-full-arm64-v8a.apk`: bundles the SenseVoice voice model, handwriting, speaker, prediction and 9-key phrase models, so it works offline right away. The streaming Paraformer model is not bundled; download it in the app if you want text while you speak.
 2. Enable **CyIME** in the system settings and make it the current keyboard.
