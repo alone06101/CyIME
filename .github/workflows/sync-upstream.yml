@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: sync-upstream
@@ -38,32 +37,28 @@ jobs:
             echo "上游 release/1.15 有 $FILES 个文件的内容未合入。"
           fi
 
-      - name: 建或更新提醒 issue（不自动合并，避免上游 rebase 造成的假冲突）
+      - name: 输出差异摘要（不依赖任何写权限，也不会失败）
         if: steps.check.outputs.files != '0'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TITLE="上游 CyIME 有新内容待同步"
           {
-            echo "上游 release/1.15 有内容未合入，差异 **$FILES** 个文件。"
+            echo "## 上游有内容未合入"
             echo
-            echo "上游最近提交："
+            echo "上游 release/1.15 与当前 main 的内容差异：**$FILES** 个文件。"
             echo
+            echo "### 上游最近提交"
+            echo
+            echo '```'
             git log -8 --date=short --pretty='- %h %ad %s' upstream/release/1.15
+            echo '```'
             echo
-            echo "差异文件（前 40 个）："
+            echo "### 差异文件（前 40 个）"
             echo
             echo '```'
             git diff --name-status upstream/release/1.15 HEAD | head -40
             echo '```'
             echo
-            echo "上游 rebase 过历史，直接 git merge upstream/release/1.15 会产生上千个冲突；请先用 git merge-tree --write-tree --merge-base=<上次合入的上游侧提交> upstream/release/1.15 main 验证 0 冲突再动手。"
-          } > /tmp/body.md
-          NUM=$(gh issue list --state open --search "$TITLE in:title" --json number --jq '.[0].number // empty')
-          if [ -n "$NUM" ]; then
-            gh issue comment "$NUM" --body-file /tmp/body.md
-            echo "已追加到 issue #$NUM"
-          else
-            gh issue create --title "$TITLE" --body-file /tmp/body.md
-          fi
+            echo "> 上游 rebase 过历史，直接 git merge upstream/release/1.15 会产生上千个冲突。"
+            echo "> 正确做法：git merge-tree --write-tree --merge-base=<上次合入的上游侧提交> upstream/release/1.15 main，0 冲突后再造提交。"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=上游有新内容::上游 release/1.15 有 $FILES 个文件未合入，差异明细见本次运行的 Summary。"
