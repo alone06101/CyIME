@@ -24,7 +24,7 @@
 >     - **单测内存**：`app/build.gradle.kts` 里固定 `maxHeapSize = 2g`、`maxParallelForks = 1`。曾经开过 3g，在 7GB 的 runner 上容易被宿主 OOM-kill，症状是 `test-results` 目录为空、反而看不到真正的编译错。
 >     - **同步上游**：`sync-upstream.yml` 每天 UTC 02:30 检查 `Cyletix/CyIME`，上游无新提交就直接跳过（不建分支、不开 PR）；GitHub 的定时任务实际会比 cron 晚几个小时排队，属正常。
 >
-> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.15.109-fork.1`（同步上游 1.15.109 / versionCode 20261553 + 整句模型 v10d；沿用备份白名单与恢复清单、万象回滚、WebDAV 流式上传与文件名白名单、词库分片 id 修复等审查修正）。
+> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.15.110-fork.1`（同步上游 1.15.110 / versionCode 20261554 + 整句模型 v10d；含上游 32 个修复：中英混输合并键、长按西文变音与数字分数、翻译/AI 默认值不再覆盖用户填写、联想常用数字、粘贴/全选/剪切补齐）。
 >
 > **上游 1.15.109 起的行为变更**：`nu`、`lu` 不再出「女」「绿」，按拼音规则改用 `nv`、`lv`（nv 女 / lv 绿 / nvsheng 女生）。以前拿 nu、lu 打这两个字的习惯要改。
 
