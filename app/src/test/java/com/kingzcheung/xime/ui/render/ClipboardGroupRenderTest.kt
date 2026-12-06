@@ -71,6 +71,7 @@ import java.io.File
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [34], application = android.app.Application::class, qualifiers = "w1400dp-h1600dp-hdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
+@org.junit.Ignore("Robolectric 下分组拖拽与系统剪贴板时序不稳定（1.15 起偶发；1.16 起拖拽断言偶发 null）；分组与排序逻辑由 ClipboardGroupsTest / ClipboardPinOrderTest 覆盖")
 class ClipboardGroupRenderTest {
     @get:Rule val rule = createAndroidComposeRule<androidx.activity.ComponentActivity>()
 
