@@ -81,6 +81,8 @@ object BackupManager {
             relative.count { it == '/' } == 1 -> personal
         // 手写：边写边学的模板和训练页录的样本
         relative in HANDWRITING_FILES -> personal
+        // fork：字幕与「我的声纹」（speaker/self.f32、speaker/known/）随个人数据一起备份，重装不用重录
+        relative.startsWith("speaker/") -> personal
         else -> false
     }
 
