@@ -67,11 +67,13 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
     // 和其他开关一样记住选择（以前只存在页面状态里，退出再进来就变回关）。
     var includePersonal by remember { mutableStateOf(BackupChoices.includePersonal(context)) }
     var includeClipboardHistory by remember { mutableStateOf(BackupChoices.includeClipboardHistory(context)) }
+    // 完整备份：连插件本体、插件配置、语音/手写/OCR 模型一起带走（体积可能 1 GB 以上）
+    var includeAssets by remember { mutableStateOf(BackupChoices.includeAssets(context)) }
     // 当前操作（"export"/"import"）：loading 只出现在触发它的按钮上，其余按钮仅禁用
     var busyOp by remember { mutableStateOf<String?>(null) }
     val busy = busyOp != null
     var message by remember { mutableStateOf<String?>(null) }
-    var pendingImport by remember { mutableStateOf<ByteArray?>(null) }
+    var pendingImport by remember { mutableStateOf<BackupManager.ArchiveInspection?>(null) }
     var pendingPortable by remember { mutableStateOf<PortableBackup.Plan?>(null) }
     var portableMessage by remember { mutableStateOf<String?>(null) }
 
@@ -115,7 +117,7 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
         busyOp = "export"
         message = null
         scope.launch {
-            val result = withContext(Dispatchers.IO) { BackupManager.exportTo(context, uri, includePersonal, includeClipboardHistory) }
+            val result = withContext(Dispatchers.IO) { BackupManager.exportTo(context, uri, includePersonal, includeClipboardHistory, includeAssets) }
             busyOp = null
             message = result.fold(
                 onSuccess = { "备份已导出" + if (includePersonal) "(含个人词库与学习数据)" else "" },
@@ -131,7 +133,7 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
         busyOp = "import"
         message = null
         scope.launch {
-            val result = withContext(Dispatchers.IO) { BackupManager.readBackup(context, uri) }
+            val result = withContext(Dispatchers.IO) { BackupManager.prepareImport(context, uri) }
             busyOp = null
             result.fold(
                 onSuccess = { pendingImport = it },
@@ -140,18 +142,26 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
         }
     }
 
-    pendingImport?.let { bytes ->
+    pendingImport?.let { inspection ->
+        val detail = buildString {
+            append("备份版本：").append(inspection.versionName.ifBlank { "未知" })
+            append("\n设置和词库会覆盖现在的，剪贴板记录会合并。")
+            if (inspection.assets) append("\n这份备份还包含插件与模型，恢复后会一并写回。")
+        }
         AlertDialog(
-            onDismissRequest = { pendingImport = null },
+            onDismissRequest = { inspection.file.delete(); pendingImport = null },
             title = { Text("从备份恢复") },
-            text = { Text("备份里的设置和词库会覆盖现在的，剪贴板记录会合并。") },
+            text = { Text(detail) },
             confirmButton = {
                 TextButton(onClick = {
                     pendingImport = null
                     busyOp = "import"
                     message = null
                     scope.launch {
-                        val result = withContext(Dispatchers.IO) { BackupManager.importBackup(context, bytes) }
+                        val result = withContext(Dispatchers.IO) {
+                            try { BackupManager.importBackup(context, inspection.file) }
+                            finally { inspection.file.delete() }
+                        }
                         busyOp = null
                         message = result.fold(
                             onSuccess = { "恢复完成，设置已生效" },
@@ -160,7 +170,7 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
                     }
                 }) { Text("覆盖并恢复") }
             },
-            dismissButton = { TextButton(onClick = { pendingImport = null }) { Text("取消") } }
+            dismissButton = { TextButton(onClick = { inspection.file.delete(); pendingImport = null }) { Text("取消") } }
         )
     }
 
@@ -209,8 +219,19 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
                         checked = includeClipboardHistory,
                         onCheckedChange = { includeClipboardHistory = it; BackupChoices.setIncludeClipboardHistory(context, it) }
                     )
+                    SettingsToggleItem(
+                        icon = Icons.TwoTone.Download,
+                        title = "完整备份（含插件与模型）",
+                        subtitle = "插件、插件配置、语音/手写/OCR 模型一起打包，体积可能到 1 GB",
+                        checked = includeAssets,
+                        onCheckedChange = { includeAssets = it; BackupChoices.setIncludeAssets(context, it) }
+                    )
                     Text(
-                        text = "手机 ZIP 备份总会包含设置、主题、布局和固定的剪贴板记录。不含插件、模型、图片和密码。",
+                        text = if (includeAssets) {
+                            "完整备份会包含设置、主题、布局、词库、剪贴板、插件与模型，恢复后逐项写回。"
+                        } else {
+                            "手机 ZIP 备份总会包含设置、主题、布局和固定的剪贴板记录。勾选上面的完整备份才会带插件与模型。"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.outline,
                         modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
@@ -366,6 +387,15 @@ internal object BackupChoices {
     fun setIncludePersonal(context: android.content.Context, include: Boolean) {
         com.kingzcheung.xime.settings.SettingsPreferences.getPrefsPublic(context).edit()
             .putBoolean(KEY_INCLUDE_PERSONAL, include).apply()
+    }
+
+    /** 「完整备份」：连插件本体、插件配置与语音/手写/OCR 模型一起打包，默认关（体积可能 1 GB 以上）。 */
+    const val KEY_INCLUDE_ASSETS = "backup_include_assets"
+    fun includeAssets(context: android.content.Context): Boolean =
+        com.kingzcheung.xime.settings.SettingsPreferences.getPrefsPublic(context).getBoolean(KEY_INCLUDE_ASSETS, false)
+    fun setIncludeAssets(context: android.content.Context, include: Boolean) {
+        com.kingzcheung.xime.settings.SettingsPreferences.getPrefsPublic(context).edit()
+            .putBoolean(KEY_INCLUDE_ASSETS, include).apply()
     }
 
     /** 「包含剪贴板历史」，默认关（用户 11-11 转述）；固定和分组的记录不看它，总会备份。 */

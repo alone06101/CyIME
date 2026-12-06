@@ -13,7 +13,7 @@ internal interface BackupPreferenceStore {
 /** Validate the complete archive, then commit files and preferences with rollback. */
 internal object BackupRestoreTransaction {
     @Synchronized
-    fun restore(filesDir: File, preferences: BackupPreferenceStore, bytes: ByteArray): Result<Unit> {
+    fun restore(filesDir: File, preferences: BackupPreferenceStore, input: java.io.InputStream): Result<Unit> {
         val staging = File(filesDir, ".restore-${UUID.randomUUID()}")
         val changes = mutableListOf<Pair<File, File>>()
         val oldFiles = linkedMapOf<File, File?>()
@@ -34,7 +34,7 @@ internal object BackupRestoreTransaction {
             check(staging.mkdirs()) { "无法创建恢复暂存目录" }
             var count = 0
             val seen = hashSetOf<String>()
-            ZipInputStream(bytes.inputStream()).use { input ->
+            ZipInputStream(input).use { input ->
                 while (true) {
                     val entry = input.nextEntry ?: break
                     if (entry.isDirectory) { input.closeEntry(); continue }
@@ -69,6 +69,11 @@ internal object BackupRestoreTransaction {
                             !metadata -> target(File(filesDir, "rime"), if (newerCustom) KeysConfigHelper.XIME_CUSTOM_CONFIG_FILE else name)
                             rel == "plugins.xml" -> File(filesDir, "plugins.xml")
                             rel.startsWith("plugins/") -> target(File(filesDir, "plugins"), rel.removePrefix("plugins/"))
+                            rel.startsWith("plugin_icons/") -> target(File(filesDir, "plugin_icons"), rel.removePrefix("plugin_icons/"))
+                            // 完整备份：语音/手写/OCR 模型与本地模型目录
+                            rel.startsWith("models/") -> target(File(filesDir, "models"), rel.removePrefix("models/"))
+                            rel.startsWith("ocr_models/") -> target(File(filesDir, "ocr_models"), rel.removePrefix("ocr_models/"))
+                            rel.startsWith("asr_models/") -> target(File(filesDir, "asr_models"), rel.removePrefix("asr_models/"))
                             rel.startsWith("files/") -> rel.removePrefix("files/").let { path ->
                                 require(BackupManager.isFilesEntry(path, personal = true)) { "备份包包含未知文件: $path" }
                                 target(filesDir, path)

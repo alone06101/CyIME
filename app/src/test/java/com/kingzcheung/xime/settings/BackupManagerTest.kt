@@ -539,4 +539,25 @@ class BackupManagerTest {
         assertEquals(listOf("https://b/"), mirrors("xime_index:\n  base_urls: [\"https://b/\"]\n$newerKey:\n  base_urls: [\"https://a/\"]\n"))
         assertEquals(null, mirrors("unrelated: 1\n"))
     }
+
+    @Test
+    fun fullBackupCarriesPluginsAndModels() {
+        val root = tempDir.newFolder("files")
+        File(root, "models").mkdirs()
+        File(root, "models/asr.onnx").writeText("model")
+        File(root, "plugins").mkdirs()
+        File(root, "plugins/demo.xipk").writeText("plugin")
+        File(root, "plugin_icons").mkdirs()
+        File(root, "plugin_icons/demo.png").writeText("icon")
+        File(root, "plugins.xml").writeText("<plugins/>")
+
+        val plain = BackupManager.localBackupFiles(root, includePersonal = false).map { it.first }
+        assertTrue("普通备份不该带模型", plain.none { it.contains("models/") })
+
+        val full = BackupManager.localBackupFiles(root, includePersonal = false, includeAssets = true).map { it.first }
+        assertTrue(full.contains("_xime_backup/models/asr.onnx"))
+        assertTrue(full.contains("_xime_backup/plugins/demo.xipk"))
+        assertTrue(full.contains("_xime_backup/plugin_icons/demo.png"))
+        assertTrue(full.contains("_xime_backup/plugins.xml"))
+    }
 }

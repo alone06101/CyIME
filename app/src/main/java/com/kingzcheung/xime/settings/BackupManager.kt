@@ -67,6 +67,9 @@ object BackupManager {
 
     private const val MAX_ARCHIVE_BYTES = 256L * 1024 * 1024
 
+    /** 完整备份（含语音/手写/OCR 模型）走磁盘流式，最多允许 4 GiB。 */
+    internal const val MAX_STREAM_ARCHIVE_BYTES = 4L * 1024 * 1024 * 1024
+
     private val BACKUP_SUBDIRS = setOf("learning-profiles", "handwriting_templates", "handwriting_training")
 
     private val HANDWRITING_FILES = setOf(
@@ -163,8 +166,8 @@ object BackupManager {
             (relative.startsWith("user_") && !relative.startsWith("user_cyime_cells_") && relative.endsWith(".dict.yaml"))
     }
 
-    /** 列出本地备份要写入的文件：条目名 → 源文件（纯 JVM，便于单测）。 */
-    internal fun localBackupFiles(filesDir: File, includePersonal: Boolean): List<Pair<String, File>> {
+    /** 列出本地备份要写入的文件：条目名 → 源文件（纯 JVM，便于单测）。[includeAssets]：连插件与模型一起带走。 */
+    internal fun localBackupFiles(filesDir: File, includePersonal: Boolean, includeAssets: Boolean = false): List<Pair<String, File>> {
         val result = mutableListOf<Pair<String, File>>()
         val rimeDir = File(filesDir, "rime")
         rimeDir.walkTopDown().filter { it.isFile }.forEach { file ->
@@ -183,6 +186,16 @@ object BackupManager {
         File(filesDir, CELLS_DIR).listFiles().orEmpty()
             .filter { it.isFile && isCellEntry(it.name) }
             .forEach { result += (META_PREFIX + "cells/" + it.name) to it }
+        if (includeAssets) {
+            // 完整备份：插件本体与配置、插件图标、语音/手写/OCR 模型，全部按原相对路径写进包里
+            File(filesDir, "plugins.xml").takeIf { it.isFile }?.let { result += (META_PREFIX + "plugins.xml") to it }
+            listOf("plugins", "plugin_icons", "models", "ocr_models", "asr_models").forEach { dirName ->
+                File(filesDir, dirName).walkTopDown().filter { it.isFile }.forEach { file ->
+                    val relative = file.relativeTo(filesDir).path.replace('\\', '/')
+                    result += (META_PREFIX + relative) to file
+                }
+            }
+        }
         return result.sortedBy { it.first }
     }
 
@@ -195,8 +208,9 @@ object BackupManager {
     }
 
     /** 写本地备份包到 [output]，返回写入的文件数（不含设置 JSON）。[clipboard]：剪贴板记录 JSON，null 不写。 */
-    fun writeLocalBackup(context: Context, output: OutputStream, includePersonal: Boolean, clipboard: String? = null): Int {
-        val files = localBackupFiles(context.filesDir, includePersonal)
+    fun writeLocalBackup(context: Context, output: OutputStream, includePersonal: Boolean, clipboard: String? = null,
+        includeAssets: Boolean = false): Int {
+        val files = localBackupFiles(context.filesDir, includePersonal, includeAssets)
         ZipOutputStream(output).use { zos ->
             fun put(name: String, bytes: ByteArray) {
                 zos.putNextEntry(ZipEntry(name)); zos.write(bytes); zos.closeEntry()
@@ -208,6 +222,7 @@ object BackupManager {
                 .put("versionCode", BuildConfig.VERSION_CODE)
                 .put("createdAt", System.currentTimeMillis())
                 .put("personalData", includePersonal)
+                .put("assetData", includeAssets)
                 .toString(2).toByteArray(Charsets.UTF_8))
             val settings = prefsToJson(context.getSharedPreferences(PREFS_NAME_SETTINGS, Context.MODE_PRIVATE))
             put(META_PREFIX + "settings.json", stripDeviceState(settings).toByteArray(Charsets.UTF_8))
@@ -231,17 +246,21 @@ object BackupManager {
         return files.size
     }
 
-    /** 导出到用户选择的文档 Uri。 */
-    fun exportTo(context: Context, uri: Uri, includePersonal: Boolean, includeClipboardHistory: Boolean = false): Result<Int> = runCatching {
+    /** 导出到用户选择的文档 Uri。[includeAssets]：连插件与模型一起导出。 */
+    fun exportTo(context: Context, uri: Uri, includePersonal: Boolean, includeClipboardHistory: Boolean = false,
+        includeAssets: Boolean = false): Result<Int> = runCatching {
         val clipboard = clipboardBackupJson(context, includeClipboardHistory)
         val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("无法写入所选位置")
-        output.use { writeLocalBackup(context, it, includePersonal, clipboard) }
+        output.use { writeLocalBackup(context, it, includePersonal, clipboard, includeAssets) }
     }.onFailure { Log.e(TAG, "exportTo failed", it) }
 
     /** 备份包字节，内容和「导出备份」一样（WebDAV 上传用）。 */
-    fun archiveBytes(context: Context, includePersonal: Boolean, includeClipboardHistory: Boolean): ByteArray {
+    fun archiveBytes(context: Context, includePersonal: Boolean, includeClipboardHistory: Boolean,
+        includeAssets: Boolean = false): ByteArray {
         val clipboard = clipboardBackupJson(context, includeClipboardHistory)
-        return java.io.ByteArrayOutputStream().also { writeLocalBackup(context, it, includePersonal, clipboard) }.toByteArray()
+        return java.io.ByteArrayOutputStream().also {
+            writeLocalBackup(context, it, includePersonal, clipboard, includeAssets)
+        }.toByteArray()
     }
 
     /** 从别处（WebDAV）下载的备份包：太大或不是 CyIME 备份时拒绝，和 [readBackup] 同一条规矩。 */
@@ -296,8 +315,73 @@ object BackupManager {
         else Result.failure(Exception("设置已恢复，但输入方案重新部署失败，请在方案设置中重新部署"))
     }
 
+    /**
+     * 从文件恢复完整备份（可能含模型，几 GiB）：整包流式解包，剪贴板条目单独取出合并，
+     * 恢复后重建双拼方案、重载自定义布局并重新部署，做到「备份什么、回来就是什么」。
+     */
+    suspend fun importBackup(context: Context, file: java.io.File): Result<Unit> {
+        restoreArchive(context, file).onFailure { return Result.failure(it) }
+        runCatching {
+            val json = java.util.zip.ZipFile(file).use { zf ->
+                val entry = zf.getEntry(CLIPBOARD_ENTRY)
+                    ?: zf.getEntry(CLIPBOARD_ENTRY.removePrefix(META_PREFIX))
+                entry?.let { zf.getInputStream(it).reader(Charsets.UTF_8).readText() }
+            }
+            json?.let { text ->
+                com.kingzcheung.xime.clipboard.ClipboardManager.getInstance(context)
+                    .importItems(com.kingzcheung.xime.clipboard.ClipboardImport.parse(text))
+            }
+        }.onFailure { Log.w(TAG, "restore clipboard failed", it) }
+        runCatching { CustomKeyboardLayouts.load(context) }
+            .onFailure { Log.w(TAG, "reload custom layouts failed", it) }
+        runCatching { DoublePinyinSchemes.install(context, SchemaManager.getRimeDir(context)) }
+            .onFailure { Log.w(TAG, "regenerate double pinyin schemes failed", it) }
+        val deployed = runCatching { com.kingzcheung.xime.rime.RimeConfigHelper.redeploy(context) }.getOrDefault(false)
+        return if (deployed) Result.success(Unit)
+        else Result.failure(Exception("设置已恢复，但输入方案重新部署失败，请在方案设置中重新部署"))
+    }
+
+    /**
+     * 检查用户选中的备份包：先复制到缓存目录（流式，不整包进内存），再看大小与 manifest，
+     * 返回可交给 [importBackup] 的文件与内容说明，供确认框显示「是否含模型/插件」。
+     */
+    fun prepareImport(context: Context, uri: Uri): Result<ArchiveInspection> = runCatching {
+        val tmp = java.io.File(context.cacheDir, "import-${System.currentTimeMillis()}.zip")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            tmp.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+        } ?: error("无法读取所选文件")
+        require(tmp.length() in 1..MAX_STREAM_ARCHIVE_BYTES) { "备份文件过大" }
+        val meta = java.util.zip.ZipFile(tmp).use { zf ->
+            val entry = zf.getEntry(META_PREFIX + "manifest.json")
+                ?: zf.getEntry("manifest.json")
+                ?: error("此文件不是有效的 CyIME 备份")
+            org.json.JSONObject(zf.getInputStream(entry).reader(Charsets.UTF_8).readText())
+        }
+        ArchiveInspection(
+            file = tmp,
+            personal = meta.optBoolean("personalData", false),
+            assets = meta.optBoolean("assetData", false),
+            versionName = meta.optString("versionName")
+        )
+    }.onFailure { Log.e(TAG, "prepareImport failed", it) }
+
+    /** 备份包的体检结果：[assets] 为真表示带插件与模型。[file] 是缓存里的临时副本，用完要删。 */
+    data class ArchiveInspection(
+        val file: java.io.File,
+        val personal: Boolean,
+        val assets: Boolean,
+        val versionName: String
+    )
+
     /** 校验 zip 条目路径并解压覆盖（rime 文件 + META 元数据路由），Android 入口。 */
-    fun restoreArchive(context: Context, bytes: ByteArray): Result<Unit> {
+    fun restoreArchive(context: Context, bytes: ByteArray): Result<Unit> =
+        restoreArchiveStream(context) { java.io.ByteArrayInputStream(bytes) }
+
+    /** 完整备份（可能带模型，几 GiB）从文件流式恢复，不整包读进内存。 */
+    fun restoreArchive(context: Context, file: java.io.File): Result<Unit> =
+        restoreArchiveStream(context) { file.inputStream() }
+
+    private fun restoreArchiveStream(context: Context, open: () -> java.io.InputStream): Result<Unit> {
         val filesDir = context.filesDir
         val store = object : BackupPreferenceStore {
             override fun validate(json: ByteArray) { parsePrefs(json) }
@@ -315,7 +399,7 @@ object BackupManager {
             }
         }
         return com.kingzcheung.xime.rime.RimeEngine.getInstance().restoreUserData {
-            BackupRestoreTransaction.restore(filesDir, store, bytes)
+            BackupRestoreTransaction.restore(filesDir, store, open())
         }.onSuccess {
             Log.i(TAG, "Restore done -> ${filesDir.path}")
         }.onFailure { e ->
