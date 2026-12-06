@@ -33,7 +33,7 @@ class BackupManagerTest {
         zipOf(entries.mapValues { it.value.toByteArray() })
 
     private fun restore(filesDir: File, bytes: ByteArray) =
-        BackupRestoreTransaction.restore(filesDir, object : BackupPreferenceStore {
+        restoreBytes(filesDir, object : BackupPreferenceStore {
             override fun validate(json: ByteArray) { BackupManager.parsePrefs(json) }
             override fun snapshot(name: String) = (restoredPrefs[name] ?: "{}").toByteArray()
             override fun restore(name: String, json: ByteArray, replace: Boolean) {
@@ -235,7 +235,7 @@ class BackupManagerTest {
                 if (!replace && name == "plugin_cfg_demo") error("disk full")
             }
         }
-        val result = BackupRestoreTransaction.restore(files, store, zipOfText(linkedMapOf(
+        val result = restoreBytes(files, store, zipOfText(linkedMapOf(
             "default.yaml" to "replacement", "new.yaml" to "new",
             BackupManager.META_PREFIX + "settings.json" to "{}",
             BackupManager.META_PREFIX + "plugin_configs/demo.json" to "{}",
@@ -560,4 +560,8 @@ class BackupManagerTest {
         assertTrue(full.contains("_xime_backup/plugin_icons/demo.png"))
         assertTrue(full.contains("_xime_backup/plugins.xml"))
     }
+
+    /** 测试里仍按字节传，转成恢复事务要的流。 */
+    private fun restoreBytes(files: File, store: BackupPreferenceStore, bytes: ByteArray) =
+        BackupRestoreTransaction.restore(files, store, bytes.inputStream())
 }
