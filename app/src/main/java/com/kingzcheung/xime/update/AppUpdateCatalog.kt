@@ -44,14 +44,16 @@ object AppUpdateCatalog {
     // fork：更新只认本仓库的 Release。国内也不再指向上游魔搭的 releases.json——那边发的是官方签名包，装不上。
     fun releasesPage(@Suppress("UNUSED_PARAMETER") domestic: Boolean): String = RELEASES_PAGE
 
-    fun githubAssetUrl(tag: String, name: String) = "https://github.com/Cyletix/CyIME/releases/download/$tag/$name"
+    fun githubAssetUrl(tag: String, name: String) = "https://github.com/alone06101/CyIME/releases/download/$tag/$name"
 
     fun modelscopeAssetUrl(tag: String, name: String) = DownloadMirrors.CYIME_MODELSCOPE + "app/$tag/$name"
 
     /** 给安装包补上另一边的同名文件作备用线路。 */
     fun withMirror(release: AppRelease, fromModelScope: Boolean): AppRelease {
         val asset = release.asset ?: return release
-        val other = if (fromModelScope) githubAssetUrl(release.tag, asset.name) else modelscopeAssetUrl(release.tag, asset.name)
+        // fork：魔搭那边只有上游官方签名的包，当备用线路只会装失败，所以不再补这条镜像。
+        if (!fromModelScope) return release
+        val other = githubAssetUrl(release.tag, asset.name)
         return release.copy(asset = asset.copy(mirrors = (asset.mirrors + other).filter { it != asset.url }.distinct()))
     }
 

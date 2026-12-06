@@ -112,11 +112,11 @@ class AppUpdateCatalogTest {
     @Test
     fun eachSourceFallsBackToTheOther() {
         val fromModelScope = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(modelscope, false, listOf("arm64-v8a"))!!, true)
-        assertEquals(listOf("https://github.com/Cyletix/CyIME/releases/download/1.15.47/CyIME-1.15.47-arm64-v8a.apk"),
+        assertEquals(listOf(AppUpdateCatalog.githubAssetUrl("1.15.47", "CyIME-1.15.47-arm64-v8a.apk")),
             fromModelScope.asset!!.mirrors)
         val fromGitHub = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(releases, false, listOf("arm64-v8a"))!!, false)
-        assertEquals(listOf(AppUpdateCatalog.modelscopeAssetUrl("1.14.156", "CyIME-1.14.156-arm64-v8a.apk")),
-            fromGitHub.asset!!.mirrors)
+        // fork：本仓库的包不再补魔搭镜像（那边只有上游官方签名，装了会失败）。
+        assertEquals(emptyList<String>(), fromGitHub.asset!!.mirrors)
         val pageOnly = AppUpdateCatalog.latest(releases, false, listOf("x86_64"))!!
         assertEquals(pageOnly, AppUpdateCatalog.withMirror(pageOnly, false))
     }
