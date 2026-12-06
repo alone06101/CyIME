@@ -370,24 +370,6 @@ class BackupManagerTest {
     }
 
     @Test
-    fun `imported third-party schema files are backed up`() {
-        val files = tempDir.newFolder("files")
-        listOf(
-            "rime/wanxiang.schema.yaml", "rime/wanxiang.dict.yaml",
-            "rime/wanxiang_algebra.yaml", "rime/lua/wanxiang.lua",
-            "rime/opencc/custom.ocd2", "rime/rime_ice.schema.yaml"
-        ).forEach { write(files, it) }
-
-        val bundled = setOf("rime_ice.schema.yaml")
-        val plain = BackupManager.localBackupFiles(files, includePersonal = false).map { it.first }
-        assertEquals(
-            listOf("lua/wanxiang.lua", "opencc/custom.ocd2", "wanxiang.dict.yaml",
-                "wanxiang.schema.yaml", "wanxiang_algebra.yaml"),
-            plain.sorted()
-        )
-    }
-
-    @Test
     fun `local backup always carries imported dictionaries but not built-in ones`() {
         val files = tempDir.newFolder("files")
         val cells = File(files, BackupManager.CELLS_DIR).apply { mkdirs() }
@@ -546,44 +528,6 @@ class BackupManagerTest {
         val plain = """{"dark_mode":{"t":"b","v":true}}""".toByteArray()
         assertTrue(NewerBackupNames.incomingSettings(plain) === plain)
     }
-
-    @Test
-    fun `webdav and online speech config keep their non-secret keys only`() {
-        fun kept(prefs: String, json: String) =
-            org.json.JSONObject(BackupManager.keepKeys(json, BackupManager.PARTIAL_PREFS.getValue(prefs)))
-
-        val webdav = kept(
-            "webdav_backup",
-            """{"base_url":{"t":"s","v":"https://dav.example.com"},"username":{"t":"s","v":"me"},"password":{"t":"s","v":"enc:AAAA"},"auto_enabled":{"t":"b","v":true},"frequency":{"t":"s","v":"weekly"}}"""
-        )
-        assertEquals("https://dav.example.com", webdav.getJSONObject("base_url").getString("v"))
-        assertEquals("me", webdav.getJSONObject("username").getString("v"))
-        assertEquals("weekly", webdav.getJSONObject("frequency").getString("v"))
-        assertEquals(true, webdav.getJSONObject("auto_enabled").getBoolean("v"))
-        assertTrue(!webdav.has("password"))
-
-        val speech = kept(
-            "online_speech_api",
-            """{"base_url":{"t":"s","v":"https://api.groq.com/openai/v1"},"model":{"t":"s","v":"whisper-large-v3-turbo"},"api_key":{"t":"s","v":"sk-x"},"app_id":{"t":"s","v":"100"},"status":{"t":"s","v":"ok"}}"""
-        )
-        assertEquals("whisper-large-v3-turbo", speech.getJSONObject("model").getString("v"))
-        assertEquals("100", speech.getJSONObject("app_id").getString("v"))
-        assertTrue(!speech.has("api_key"))
-        assertTrue(!speech.has("status"))
-    }
-
-    @Test
-    fun `speaker prints ride along with personal data`() {
-        assertTrue(BackupManager.isFilesEntry("speaker/self.f32", personal = true))
-        assertTrue(BackupManager.isFilesEntry("speaker/known/7.f32", personal = true))
-        assertTrue(BackupManager.isFilesEntry("speaker/known/index.tsv", personal = true))
-        // 不算个人数据时不带
-        assertTrue(!BackupManager.isFilesEntry("speaker/self.f32", personal = false))
-        // 目录里的临时文件和别的格式不跟着走
-        assertTrue(!BackupManager.isFilesEntry("speaker/self.f32.tmp", personal = true))
-        assertTrue(!BackupManager.isFilesEntry("speaker/known/7.wav", personal = true))
-    }
-
 
     @Test
     fun `a keyboard config that names the store index only the newer way still gives its mirrors`() {

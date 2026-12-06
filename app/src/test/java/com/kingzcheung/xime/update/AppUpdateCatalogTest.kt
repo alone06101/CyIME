@@ -69,8 +69,8 @@ class AppUpdateCatalogTest {
     fun otherEditionGetsTheMirrorToo() {
         val list = "[" + release("1.15.109", asset("CyIME-1.15.109-arm64-v8a.apk"), asset("CyIME-1.15.109-full-arm64-v8a.apk")) + "]"
         val release = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(list, true, listOf("arm64-v8a"))!!, false)
-        assertEquals(listOf(AppUpdateCatalog.modelscopeAssetUrl("1.15.109", "CyIME-1.15.109-arm64-v8a.apk")),
-            release.otherEdition!!.mirrors)
+        // fork: 本仓库来源不补魔搭镜像
+        assertEquals(emptyList<String>(), release.otherEdition!!.mirrors)
     }
 
     @Test
@@ -145,18 +145,19 @@ class AppUpdateCatalogTest {
     @Test
     fun eachSourceFallsBackToTheOther() {
         val fromModelScope = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(modelscope, false, listOf("arm64-v8a"))!!, true)
-        assertEquals(listOf("https://github.com/Cyletix/CyIME/releases/download/1.15.47/CyIME-1.15.47-arm64-v8a.apk"),
+        assertEquals(listOf(AppUpdateCatalog.githubAssetUrl("1.15.47", "CyIME-1.15.47-arm64-v8a.apk")),
             fromModelScope.asset!!.mirrors)
         val fromGitHub = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(releases, false, listOf("arm64-v8a"))!!, false)
-        assertEquals(listOf(AppUpdateCatalog.modelscopeAssetUrl("1.14.156", "CyIME-1.14.156-arm64-v8a.apk")),
-            fromGitHub.asset!!.mirrors)
+        // fork: 本仓库包不补魔搭镜像
+        assertEquals(emptyList<String>(), fromGitHub.asset!!.mirrors)
         val pageOnly = AppUpdateCatalog.latest(releases, false, listOf("x86_64"))!!
         assertEquals(pageOnly, AppUpdateCatalog.withMirror(pageOnly, false))
     }
 
     @Test
     fun domesticUsersOpenModelScope() {
-        assertEquals(AppUpdateCatalog.MODELSCOPE_PAGE, AppUpdateCatalog.releasesPage(domestic = true))
+        // fork: 国内不回上游魔搭
+        assertEquals(AppUpdateCatalog.RELEASES_PAGE, AppUpdateCatalog.releasesPage(domestic = true))
         assertEquals(AppUpdateCatalog.RELEASES_PAGE, AppUpdateCatalog.releasesPage(domestic = false))
     }
 
