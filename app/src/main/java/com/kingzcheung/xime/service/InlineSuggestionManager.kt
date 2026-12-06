@@ -40,6 +40,14 @@ internal object InlineSuggestionViews {
     val views = mutableStateMapOf<InlineSuggestion, InlineContentView?>()
 
     /**
+     * 曾经 inflate 过的对象。系统可能把同一个 InlineSuggestion 实例在建议刷新后再交回来，
+     * 而此时 [views] 已被 release 清掉；再 inflate 一次就会抛 Already called #inflate()。
+     * 这里用弱引用集合记一辈子，宁可这一条建议不显示，也不能让输入法崩。
+     */
+    private val inflated: MutableSet<InlineSuggestion> =
+        java.util.Collections.newSetFromMap(java.util.WeakHashMap<InlineSuggestion, Boolean>())
+
+    /**
      * 候选栏现在的样子，由键盘报上来（[CandidateBar] 每次重组时更新）；下次向系统要建议时按它画胶囊。
      * 字色、强调色用键盘真正在用的颜色（背景图、玻璃下的字色和主题表里的不一定一样）；
      * [chipMaxWidthPx] 是「<」和收起键之间那块的宽度：一条建议最宽到这里，不会伸出去压住收起键（12-02）。
@@ -54,11 +62,19 @@ internal object InlineSuggestionViews {
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun inflate(suggestion: InlineSuggestion, context: Context, size: Size) {
-        if (views.containsKey(suggestion)) return
-        // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
-        views[suggestion] = null
-        suggestion.inflate(context, size, inflateExecutor) { contentView ->
-            if (views.containsKey(suggestion)) views[suggestion] = contentView
+        // inflate 只能对同一个对象调用一次：并发调用或系统复用同一实例时直接跳过
+        synchronized(views) {
+            if (views.containsKey(suggestion) || !inflated.add(suggestion)) return
+            // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
+            views[suggestion] = null
+        }
+        try {
+            suggestion.inflate(context, size, inflateExecutor) { contentView ->
+                if (views.containsKey(suggestion)) views[suggestion] = contentView
+            }
+        } catch (e: IllegalStateException) {
+            // Already called #inflate()：这一条不再显示，别把键盘带崩
+            synchronized(views) { views.remove(suggestion) }
         }
     }
 
