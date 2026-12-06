@@ -2062,16 +2062,6 @@ class RimeEngine {
     }
 
     /**
-     * 同一个输入重新出候选：候选来源的文件改了（长按删掉的英文词记进 cyime_en_demoted.txt、忘掉回车记住的英文词）。
-     * 以前用 setInput(getInput())，同一串编码引擎不重翻，候选栏要再按一个键才变（11-26 平板：忘记 appoint）。
-     */
-    internal fun refreshComposition(): Boolean = locked {
-        if (!isInitialized || !nativeHasSession() || nativeIsMaintaining()) return@locked false
-        candidateRevision.incrementAndGet()
-        nativeRefreshComposition()
-    }
-
-    /**
      * 长按卡片用：[text] 在当前编码下是否已固定；null＝不能固定（没在组词，或引擎正忙）。
      * 主线程调用，拿不到锁不等待。
      */

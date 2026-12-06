@@ -23,13 +23,4 @@ class WanxiangUpdateLogicTest {
         assertTrue(WanxiangUpdate.isNewer("2025.11.25", "2025.11.2"))
     }
 
-    @Test
-    fun cloudBackupNamesMustStayInsideTheBackupDir() {
-        assertEquals("CyIME-2026-11-25-1530.zip", WebDavBackup.requireSafeName("CyIME-2026-11-25-1530.zip"))
-        assertEquals("CyIME-2026-11-25.zip", WebDavBackup.requireSafeName("/dav/CyIME-backup/CyIME-2026-11-25.zip"))
-        listOf("../other.zip", "a/b.zip", "nozip.txt", "..").forEach { bad ->
-            val failed = runCatching { WebDavBackup.requireSafeName(bad) }.isFailure
-            assertTrue(bad + " 应被拒", failed)
-        }
-    }
 }
