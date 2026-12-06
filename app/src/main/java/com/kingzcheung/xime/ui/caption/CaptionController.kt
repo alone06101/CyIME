@@ -59,15 +59,6 @@ class SpeakerUi(val id: Int, ordinal: Int) {
             else -> "第 $ordinal 个人"
         }
     }
-
-    private companion object {
-        fun defaultName(id: Int, ordinal: Int) = when (id) {
-            CaptionController.REPLY_SPEAKER -> "我（写）"
-            CaptionController.SELF_SPEAKER -> "我（拿手机的人）"
-            CaptionController.SINGLE_SPEAKER -> "说话的人"
-            else -> "第 $ordinal 个人"
-        }
-    }
 }
 
 /** [wallMs] is the clock time the line appeared; session-relative times restart with every session. */
