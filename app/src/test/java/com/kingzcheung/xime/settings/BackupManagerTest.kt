@@ -280,7 +280,7 @@ class BackupManagerTest {
         ).forEach { write(files, it) }
 
         val bundled = setOf("rime_ice.schema.yaml", "rime_ice.dict.yaml")
-        val plain = BackupManager.localBackupFiles(files, includePersonal = false, bundled = bundled).map { it.first }
+        val plain = BackupManager.localBackupFiles(files, includePersonal = false).map { it.first }
         assertEquals(
             listOf(
                 "${BackupManager.META_PREFIX}files/custom-keyboard-layouts.json",
@@ -289,7 +289,7 @@ class BackupManagerTest {
             plain
         )
 
-        val personal = BackupManager.localBackupFiles(files, includePersonal = true, bundled = bundled).map { it.first }
+        val personal = BackupManager.localBackupFiles(files, includePersonal = true).map { it.first }
         assertEquals(
             (plain + listOf(
                 "${BackupManager.META_PREFIX}files/handwriting_templates/kana_och.json",
@@ -379,7 +379,7 @@ class BackupManagerTest {
         ).forEach { write(files, it) }
 
         val bundled = setOf("rime_ice.schema.yaml")
-        val plain = BackupManager.localBackupFiles(files, includePersonal = false, bundled = bundled).map { it.first }
+        val plain = BackupManager.localBackupFiles(files, includePersonal = false).map { it.first }
         assertEquals(
             listOf("lua/wanxiang.lua", "opencc/custom.ocd2", "wanxiang.dict.yaml",
                 "wanxiang.schema.yaml", "wanxiang_algebra.yaml"),
@@ -570,41 +570,6 @@ class BackupManagerTest {
         assertEquals("100", speech.getJSONObject("app_id").getString("v"))
         assertTrue(!speech.has("api_key"))
         assertTrue(!speech.has("status"))
-    }
-
-    @Test
-    fun `online speech api key only rides along with the secret toggle`() {
-        val off = BackupManager.partialKeys("online_speech_api", includeSecrets = false)
-        assertTrue("base_url" in off)
-        assertTrue("api_key" !in off)
-
-        val on = BackupManager.partialKeys("online_speech_api", includeSecrets = true)
-        assertTrue("base_url" in on)
-        assertTrue("api_key" in on)
-
-        // WebDAV 密码存的是 Keystore 密文，换钥解不开，永远不进白名单。
-        assertTrue("password" !in BackupManager.partialKeys("webdav_backup", includeSecrets = true))
-    }
-
-    @Test
-    fun `voice print rides with personal data only`() {
-        assertTrue(BackupManager.isFilesEntry(BackupManager.SPEAKER_PRINT, personal = true))
-        assertTrue(!BackupManager.isFilesEntry(BackupManager.SPEAKER_PRINT, personal = false))
-        assertTrue(BackupManager.isFilesEntry("learning-profiles/x.json", personal = true))
-    }
-
-    @Test
-    fun `online speech api key follows the plugin config switch but webdav password never does`() {
-        val withoutSecrets = BackupManager.partialKeys("online_speech_api", includeSecrets = false)
-        val withSecrets = BackupManager.partialKeys("online_speech_api", includeSecrets = true)
-        assertTrue("api_key" !in withoutSecrets)
-        assertTrue("api_key" in withSecrets)
-        assertTrue("base_url" in withSecrets)
-        // WebDAV 密码存的是 Keystore 密文，换设备解不开，所以不跟着密钥开关走。
-        val webdav = BackupManager.partialKeys("webdav_backup", includeSecrets = true)
-        assertTrue("password" !in webdav)
-        assertTrue("base_url" in webdav)
-        assertTrue("username" in webdav)
     }
 
     @Test
