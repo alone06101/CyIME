@@ -92,6 +92,80 @@ object BackupManager {
     /** 剪贴板记录在备份包里的条目。 */
     internal const val CLIPBOARD_ENTRY = META_PREFIX + "clipboard.json"
 
+    /** 密钥条目：Keystore 密文无法跨安装解密，导出时先解成明文，恢复时再重新加密写回。 */
+    internal const val SECRETS_ENTRY = META_PREFIX + "secrets.json"
+
+    /** 本应用的全部 prefs 名（含插件配置 plugin_cfg_*），按 shared_prefs 目录里实际存在的文件算。 */
+    private fun prefsNames(context: Context): List<String> =
+        File(context.applicationInfo.dataDir, "shared_prefs").listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".xml") }
+            ?.map { it.name.removeSuffix(".xml") }
+            ?.sorted()
+            .orEmpty()
+
+    /**
+     * 把各 prefs 里 `enc:` 开头的值解密成明文，供备份带走。
+     * 读不出的（换了钥匙）跳过，不把空值写进备份。
+     */
+    fun collectSecrets(context: Context): String? {
+        val root = org.json.JSONObject()
+        prefsNames(context).forEach { name ->
+            val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            val values = org.json.JSONObject()
+            prefs.all.forEach { (key, value) ->
+                if (value is String && value.startsWith("enc:")) {
+                    com.kingzcheung.xime.plugin.SecureValueCipher.decrypt(value)
+                        ?.let { values.put(key, it) }
+                }
+            }
+            if (values.length() != 0) root.put(name, values)
+        }
+        return if (root.length() == 0) null else root.toString()
+    }
+
+    /**
+     * 恢复密钥：备份里的明文重新用本机 Keystore 加密写回，覆盖包里的密文。
+     * Keystore 密钥是设备级的，卸载重装后旧密文一律作废，所以这一步是「恢复如初」的关键。
+     */
+    fun applySecrets(context: Context, json: String?) {
+        if (json.isNullOrBlank()) return
+        val root = org.json.JSONObject(json)
+        root.keys().forEach { name ->
+            val prefs = context.getSharedPreferences(name, Context.MODE_PRIVATE)
+            val values = root.getJSONObject(name)
+            val editor = prefs.edit()
+            values.keys().forEach { key ->
+                runCatching { values.getString(key) }.getOrNull()?.let { plain ->
+                    editor.putString(key, com.kingzcheung.xime.plugin.SecureValueCipher.encrypt(plain))
+                }
+            }
+            check(editor.commit()) { "密钥写回失败" }
+        }
+    }
+
+    /** 从备份包字节里取密钥条目。 */
+    private fun secretsFrom(bytes: ByteArray): String? = runCatching {
+        java.util.zip.ZipInputStream(bytes.inputStream()).use { input ->
+            var entry = input.nextEntry
+            while (entry != null) {
+                if (incomingEntry(entry.name) == SECRETS_ENTRY) {
+                    return@use input.reader(Charsets.UTF_8).readText()
+                }
+                input.closeEntry()
+                entry = input.nextEntry
+            }
+            null
+        }
+    }.getOrNull()
+
+    /** 从备份包文件里取密钥条目（流式，不整包读）。 */
+    private fun secretsFrom(file: java.io.File): String? = runCatching {
+        java.util.zip.ZipFile(file).use { zf ->
+            val entry = zf.getEntry(SECRETS_ENTRY) ?: return@use null
+            zf.getInputStream(entry).reader(Charsets.UTF_8).readText()
+        }
+    }.getOrNull()
+
     /**
      * 备份带哪些剪贴板记录（用户 11-11 转述「备份不包括剪贴板」）：固定的和分组里的总是带；普通历史只在打开
      * 「包含剪贴板历史」时带。记下的密码（敏感）一律不带；图片不带（存在缓存目录，系统随时可能清）。
@@ -209,7 +283,7 @@ object BackupManager {
 
     /** 写本地备份包到 [output]，返回写入的文件数（不含设置 JSON）。[clipboard]：剪贴板记录 JSON，null 不写。 */
     fun writeLocalBackup(context: Context, output: OutputStream, includePersonal: Boolean, clipboard: String? = null,
-        includeAssets: Boolean = false): Int {
+        includeAssets: Boolean = false, includeSecrets: Boolean = false): Int {
         val files = localBackupFiles(context.filesDir, includePersonal, includeAssets)
         ZipOutputStream(output).use { zos ->
             fun put(name: String, bytes: ByteArray) {
@@ -236,6 +310,9 @@ object BackupManager {
                     put(META_PREFIX + "prefs/$name.json", keepKeys(prefsToJson(prefs), keys).toByteArray(Charsets.UTF_8))
             }
             clipboard?.let { put(CLIPBOARD_ENTRY, it.toByteArray(Charsets.UTF_8)) }
+            if (includeSecrets) {
+                collectSecrets(context)?.let { put(SECRETS_ENTRY, it.toByteArray(Charsets.UTF_8)) }
+            }
             files.forEach { (name, file) ->
                 zos.putNextEntry(ZipEntry(name))
                 file.inputStream().use { it.copyTo(zos) }
@@ -248,18 +325,18 @@ object BackupManager {
 
     /** 导出到用户选择的文档 Uri。[includeAssets]：连插件与模型一起导出。 */
     fun exportTo(context: Context, uri: Uri, includePersonal: Boolean, includeClipboardHistory: Boolean = false,
-        includeAssets: Boolean = false): Result<Int> = runCatching {
+        includeAssets: Boolean = false, includeSecrets: Boolean = false): Result<Int> = runCatching {
         val clipboard = clipboardBackupJson(context, includeClipboardHistory)
         val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("无法写入所选位置")
-        output.use { writeLocalBackup(context, it, includePersonal, clipboard, includeAssets) }
+        output.use { writeLocalBackup(context, it, includePersonal, clipboard, includeAssets, includeSecrets) }
     }.onFailure { Log.e(TAG, "exportTo failed", it) }
 
     /** 备份包字节，内容和「导出备份」一样（WebDAV 上传用）。 */
     fun archiveBytes(context: Context, includePersonal: Boolean, includeClipboardHistory: Boolean,
-        includeAssets: Boolean = false): ByteArray {
+        includeAssets: Boolean = false, includeSecrets: Boolean = false): ByteArray {
         val clipboard = clipboardBackupJson(context, includeClipboardHistory)
         return java.io.ByteArrayOutputStream().also {
-            writeLocalBackup(context, it, includePersonal, clipboard, includeAssets)
+            writeLocalBackup(context, it, includePersonal, clipboard, includeAssets, includeSecrets)
         }.toByteArray()
     }
 
@@ -298,6 +375,9 @@ object BackupManager {
     /** 恢复后重新部署 Rime 并刷新自定义布局缓存，使设置立即生效。 */
     suspend fun importBackup(context: Context, bytes: ByteArray): Result<Unit> {
         restoreArchive(context, bytes).onFailure { return Result.failure(it) }
+        // Keystore 密文跨安装不可解，密钥先用备份里的明文重新加密写回
+        runCatching { applySecrets(context, secretsFrom(bytes)) }
+            .onFailure { Log.w(TAG, "restore secrets failed", it) }
         // 剪贴板记录合并进来，已有的不重复；这一步失败不算恢复失败。
         runCatching {
             clipboardEntry(bytes)?.let { json ->
@@ -321,6 +401,9 @@ object BackupManager {
      */
     suspend fun importBackup(context: Context, file: java.io.File): Result<Unit> {
         restoreArchive(context, file).onFailure { return Result.failure(it) }
+        // Keystore 密文跨安装不可解，密钥先用备份里的明文重新加密写回
+        runCatching { applySecrets(context, secretsFrom(file)) }
+            .onFailure { Log.w(TAG, "restore secrets failed", it) }
         runCatching {
             val json = java.util.zip.ZipFile(file).use { zf ->
                 val entry = zf.getEntry(CLIPBOARD_ENTRY)

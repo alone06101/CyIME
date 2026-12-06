@@ -69,6 +69,8 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
     var includeClipboardHistory by remember { mutableStateOf(BackupChoices.includeClipboardHistory(context)) }
     // 完整备份：连插件本体、插件配置、语音/手写/OCR 模型一起带走（体积可能 1 GB 以上）
     var includeAssets by remember { mutableStateOf(BackupChoices.includeAssets(context)) }
+    // 密钥：插件密钥/WebDAV 密码/剪贴板同步凭据，Keystore 密文卸载后解不开，只能导出明文再写回
+    var includeSecrets by remember { mutableStateOf(BackupChoices.includeSecrets(context)) }
     // 当前操作（"export"/"import"）：loading 只出现在触发它的按钮上，其余按钮仅禁用
     var busyOp by remember { mutableStateOf<String?>(null) }
     val busy = busyOp != null
@@ -117,7 +119,7 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
         busyOp = "export"
         message = null
         scope.launch {
-            val result = withContext(Dispatchers.IO) { BackupManager.exportTo(context, uri, includePersonal, includeClipboardHistory, includeAssets) }
+            val result = withContext(Dispatchers.IO) { BackupManager.exportTo(context, uri, includePersonal, includeClipboardHistory, includeAssets, includeSecrets) }
             busyOp = null
             message = result.fold(
                 onSuccess = { "备份已导出" + if (includePersonal) "(含个人词库与学习数据)" else "" },
@@ -226,8 +228,17 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
                         checked = includeAssets,
                         onCheckedChange = { includeAssets = it; BackupChoices.setIncludeAssets(context, it) }
                     )
+                    SettingsToggleItem(
+                        icon = Icons.TwoTone.Keyboard,
+                        title = "含密钥（重装后不用重填）",
+                        subtitle = "插件密钥、WebDAV 密码、剪贴板同步凭据会以明文写进备份包，请自己保管好这份文件",
+                        checked = includeSecrets,
+                        onCheckedChange = { includeSecrets = it; BackupChoices.setIncludeSecrets(context, it) }
+                    )
                     Text(
-                        text = if (includeAssets) {
+                        text = if (includeSecrets) {
+                            "密钥会以明文随包导出：恢复后自动重新加密写回，卸载重装也不用重填。备份文件不要外传。"
+                        } else if (includeAssets) {
                             "完整备份会包含设置、主题、布局、词库、剪贴板、插件与模型，恢复后逐项写回。"
                         } else {
                             "手机 ZIP 备份总会包含设置、主题、布局和固定的剪贴板记录。勾选上面的完整备份才会带插件与模型。"
@@ -396,6 +407,15 @@ internal object BackupChoices {
     fun setIncludeAssets(context: android.content.Context, include: Boolean) {
         com.kingzcheung.xime.settings.SettingsPreferences.getPrefsPublic(context).edit()
             .putBoolean(KEY_INCLUDE_ASSETS, include).apply()
+    }
+
+    /** 「含密钥」：插件密钥、WebDAV 密码、剪贴板同步凭据以明文写进备份包，重装后写回。默认关。 */
+    const val KEY_INCLUDE_SECRETS = "backup_include_secrets"
+    fun includeSecrets(context: android.content.Context): Boolean =
+        com.kingzcheung.xime.settings.SettingsPreferences.getPrefsPublic(context).getBoolean(KEY_INCLUDE_SECRETS, false)
+    fun setIncludeSecrets(context: android.content.Context, include: Boolean) {
+        com.kingzcheung.xime.settings.SettingsPreferences.getPrefsPublic(context).edit()
+            .putBoolean(KEY_INCLUDE_SECRETS, include).apply()
     }
 
     /** 「包含剪贴板历史」，默认关（用户 11-11 转述）；固定和分组的记录不看它，总会备份。 */
