@@ -82,6 +82,8 @@ jobs:
           mkdir -p dist
           VER="${{ github.event.inputs.version }}"
           VER="${VER#v}"
+          # v1.15.110-fork.2 → 1.15.110.2，避免文件名里出现两个 fork，也保证 abi 段紧跟版本
+          VER="${VER/-fork./.}"
           for f in app/build/outputs/apk/release/*.apk; do
             base="$(basename "$f" .apk)"
             abi="$(printf '%s' "$base" | grep -oE '(arm64-v8a|armeabi-v7a|universal|x86_64|x86)$' || true)"
