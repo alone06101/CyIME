@@ -137,4 +137,33 @@ class AppUpdateCatalogTest {
         assertFalse(AppUpdateCatalog.isStoreInstaller("com.google.android.packageinstaller"))
         assertFalse(AppUpdateCatalog.isStoreInstaller("com.android.shell"))
     }
+
+    // fork：tag 带 -fork.N，资产名带 fork-，两个都要认
+    @Test
+    fun parsesForkTagAndForkAsset() {
+        val forkReleases = "[" + release(
+            "v1.15.110-fork.2",
+            asset("CyIME-fork-1.15.110-arm64-v8a.apk"),
+            asset("CyIME-fork-1.15.110-universal.apk"),
+        ) + "]"
+        val latest = AppUpdateCatalog.latest(forkReleases, full = false, abis = listOf("arm64-v8a"))!!
+        assertEquals("1.15.110.2", latest.version)
+        assertEquals("CyIME-fork-1.15.110-arm64-v8a.apk", latest.asset!!.name)
+    }
+
+    // fork 序号参与比较：同一上游版本重打包也要能提示
+    @Test
+    fun forkNumberMakesSameUpstreamVersionNewer() {
+        assertTrue(AppUpdateCatalog.isNewer("1.15.110.2", "1.15.110.1"))
+        assertTrue(AppUpdateCatalog.isNewer("1.15.110.1", "1.15.110"))
+        assertFalse(AppUpdateCatalog.isNewer("1.15.110.1", "1.15.110.1"))
+        assertFalse(AppUpdateCatalog.isNewer("1.15.110", "1.15.110.1"))
+    }
+
+    // 旧命名（不带 fork-）仍然要认，历史 Release 还在
+    @Test
+    fun stillParsesUpstreamStyleAssetName() {
+        val latest = AppUpdateCatalog.latest(releases, full = false, abis = listOf("armeabi-v7a"))!!
+        assertEquals("1.14.156", latest.version)
+    }
 }

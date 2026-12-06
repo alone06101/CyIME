@@ -136,10 +136,10 @@ object AppUpdater {
         }
     }
 
-    /** 国内先查魔搭，海外先查 GitHub；一边连不上、被限流或没有内容就换另一边。两边都失败才算失败。 */
-    private fun fetchLatest(domestic: Boolean): AppRelease? {
+    /** fork：只查本仓库的 GitHub Release。上游魔搭的 releases.json 发的是官方签名包，下载了也覆盖不上。 */
+    private fun fetchLatest(@Suppress("UNUSED_PARAMETER") domestic: Boolean): AppRelease? {
         var firstError: Exception? = null
-        for (fromModelScope in if (domestic) listOf(true, false) else listOf(false, true)) {
+        for (fromModelScope in listOf(false)) {
             try {
                 val latest = fetchFrom(fromModelScope) ?: continue
                 // 自用版（打包器「装到我的设备」）带个人九键模型、CyLM 和私有释义，公开包覆盖上去会把它们换掉：

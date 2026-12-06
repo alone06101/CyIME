@@ -24,10 +24,12 @@ object InstallIntegrity {
      * 换了老用户就无法覆盖升级）。以后 F-Droid 等商店若用自己的密钥重签，把它的证书加到这里。
      */
     internal val OFFICIAL_CERTS: Set<String> = setOf(
-        "e0d419cbfc7715e0be5bd98e7e5a26ab7d147a67b15d0961797197e6c76c05e2",
+        // fork：只认本仓库构建用的签名（2026-11-25 生成，O=alone06101）。
+        // 上游官方证书不再算「官方」——否则用户装上官方包会被判可信，之后本 fork 覆盖升级会因签名不同失败。
+        "98de8597144ba6cbc2e49928823a5a4fdec2c3a66355d2f893b291964e14b33b",
     )
 
-    const val DOWNLOAD_URL = "https://github.com/Cyletix/CyIME/releases"
+    const val DOWNLOAD_URL = "https://github.com/alone06101/CyIME/releases"
 
     enum class Result {
         /** 作者签名。 */

@@ -36,12 +36,13 @@ data class AppReleaseAsset(
  * 再写 app/releases.json（格式和 GitHub 发布列表相同，只有最新一版）。两边的安装包逐字节相同。
  */
 object AppUpdateCatalog {
-    const val RELEASES_API = "https://api.github.com/repos/Cyletix/CyIME/releases?per_page=30"
-    const val RELEASES_PAGE = "https://github.com/Cyletix/CyIME/releases"
+    const val RELEASES_API = "https://api.github.com/repos/alone06101/CyIME/releases?per_page=30"
+    const val RELEASES_PAGE = "https://github.com/alone06101/CyIME/releases"
     const val MODELSCOPE_RELEASES = DownloadMirrors.CYIME_MODELSCOPE + "app/releases.json"
     const val MODELSCOPE_PAGE = "https://www.modelscope.cn/models/Cyletix/cyime-model/files"
 
-    fun releasesPage(domestic: Boolean): String = if (domestic) MODELSCOPE_PAGE else RELEASES_PAGE
+    // fork：更新只认本仓库的 Release。国内也不再指向上游魔搭的 releases.json——那边发的是官方签名包，装不上。
+    fun releasesPage(@Suppress("UNUSED_PARAMETER") domestic: Boolean): String = RELEASES_PAGE
 
     fun githubAssetUrl(tag: String, name: String) = "https://github.com/Cyletix/CyIME/releases/download/$tag/$name"
 
@@ -68,9 +69,10 @@ object AppUpdateCatalog {
 
     fun isStoreInstaller(installer: String?): Boolean = installer in STORE_INSTALLERS
 
-    private val androidTag = Regex("""^v?(\d+\.\d+\.\d+)$""")
-    // CyIME-1.14.156-arm64-v8a.apk / CyIME-1.14.156-full-arm64-v8a.apk（1.14.72 里的完整版文件名是 1.14.73）。
-    private val apkName = Regex("""^CyIME-\d+(?:\.\d+)*(-full)?-(.+)\.apk$""")
+    // v1.15.110 或 v1.15.110-fork.2；fork 的序号并进第 4 段参与比较，同一上游版本重打包也能提示。
+    private val androidTag = Regex("""^v?(\d+\.\d+\.\d+)(?:-fork\.(\d+))?$""")
+    // CyIME-1.14.156-arm64-v8a.apk / CyIME-1.14.156-full-arm64-v8a.apk / CyIME-fork-1.15.110-arm64-v8a.apk
+    private val apkName = Regex("""^CyIME-(?:fork-)?\d+(?:\.\d+)*(-full)?-(.+)\.apk$""")
     private val json = Json { ignoreUnknownKeys = true }
 
     fun parseVersion(text: String): List<Int> =
@@ -103,7 +105,9 @@ object AppUpdateCatalog {
     private fun parseRelease(release: JsonObject, full: Boolean, abis: List<String>): AppRelease? {
         if (release.flag("draft") || release.flag("prerelease")) return null
         val tag = release.text("tag_name") ?: return null
-        val version = androidTag.find(tag)?.groupValues?.get(1) ?: return null
+        val tagMatch = androidTag.find(tag) ?: return null
+        val version = tagMatch.groupValues[1] +
+            tagMatch.groupValues[2].takeIf { it.isNotEmpty() }?.let { ".$it" }.orEmpty()
         val page = release.text("html_url") ?: "$RELEASES_PAGE/tag/$tag"
         val assets = runCatching { release["assets"]?.jsonArray }.getOrNull().orEmpty()
             .mapNotNull { it as? JsonObject }

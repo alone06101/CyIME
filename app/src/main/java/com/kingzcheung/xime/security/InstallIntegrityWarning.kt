@@ -28,8 +28,8 @@ fun InstallIntegrityWarning() {
     AlertDialog(
         onDismissRequest = { dismissed = true },
         properties = DialogProperties(dismissOnClickOutside = false),
-        title = { Text("非官方安装包") },
-        text = { Text("这个 CyIME 不是作者签名发布的，可能被人改过。输入法能看到你打的每个字，请卸载后从官方下载页重新安装。") },
+        title = { Text("非本 fork 签名的安装包") },
+        text = { Text("这个 CyIME 不是 alone06101/CyIME 这个 fork 签名发布的，可能被人改过。输入法能看到你打的每个字，请卸载后从本 fork 的发布页重新安装。") },
         confirmButton = {
             TextButton(onClick = {
                 dismissed = true
