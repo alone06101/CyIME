@@ -425,3 +425,11 @@ dependencies {
         }
     }
 }
+
+// 1.16：单测数量翻倍（新增 ~98 个测试文件，多为 Robolectric 渲染），
+// 既并行又给硬超时——否则单个卡住的用例会把 CI 拖成两个小时。
+tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
+    maxHeapSize = "2g"
+    maxParallelForks = 2
+    timeout.set(java.time.Duration.ofMinutes(50))
+}

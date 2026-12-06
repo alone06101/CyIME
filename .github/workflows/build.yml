@@ -74,6 +74,7 @@ jobs:
         run: chmod +x gradlew
         
       - name: Run Unit Tests
+        timeout-minutes: 55
         run: |
           set -o pipefail
           ./gradlew :app:testDebugUnitTest :plugin-core:testDebugUnitTest --no-daemon 2>&1 | tee /tmp/unit-tests.log
