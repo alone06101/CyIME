@@ -87,7 +87,8 @@ val checkCharacterCoverage by tasks.registering {
             val templateOnly = standard.keys.count { it !in modelChars }
             handwritingNote = "手写：模型类别里有 ${8105 - templateOnly} 字，只靠模板 $templateOnly 字"
         } else {
-            gaps["手写没查：没有 ${modelIndex.path}（先跑 scripts/prepare-bundled-models.py）"] = listOf("ochwpro/char_index.json")
+            // 手写模型是单独下载的（scripts/prepare-bundled-models.py）；CI 没下载时只提示「没查」，不算缺字。
+            println("手写没查：没有 ${modelIndex.path}（先跑 scripts/prepare-bundled-models.py），本次跳过手写检查")
             handwritingNote = "手写：没查"
         }
 
