@@ -1,8 +1,5 @@
 pluginManagement {
     repositories {
-        // CI 上 Maven Central 会 429 限流（junit、robolectric 都中过），先走国内镜像，原仓库兜底
-        maven("https://maven.aliyun.com/repository/public") { name = "AliyunPublic" }
-        maven("https://maven.aliyun.com/repository/gradle-plugin") { name = "AliyunGradlePlugin" }
         gradlePluginPortal()
         mavenCentral()
         google {
