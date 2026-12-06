@@ -430,5 +430,7 @@ dependencies {
 // 既并行又给硬超时——否则单个卡住的用例会把 CI 拖成两个小时。
 tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
     maxHeapSize = "2g"
-    maxParallelForks = 2
+    // 1.16 的学习/备份类用例会读同一个 user_ngram_cache.json 与备份目录，
+    // 并行 fork 会互相写脏，因此保持串行；耗时交给工作流步骤上限兜住。
+    maxParallelForks = 1
 }
