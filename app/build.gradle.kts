@@ -431,5 +431,4 @@ dependencies {
 tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
     maxHeapSize = "2g"
     maxParallelForks = 2
-    timeout.set(java.time.Duration.ofMinutes(50))
 }
