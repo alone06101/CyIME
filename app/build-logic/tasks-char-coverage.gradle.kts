@@ -27,7 +27,9 @@ val checkCharacterCoverage by tasks.registering {
     inputs.dir(strokeRoot)
     inputs.dir(cangjieRoot)
     inputs.file(rareTemplates)
-    inputs.file(modelIndex).optional()
+    // 只有模型缓存已经下载时才把它算作输入：CI 里不一定跑 scripts/prepare-bundled-models.py，
+    // 直接 inputs.file().optional() 在 Gradle 9.5 仍会校验文件存在，导致整条构建失败。
+    if (modelIndex.isFile) inputs.file(modelIndex)
     // 表情（12-01：🌚 找不到）：面板要有 Unicode 最新一版的全部表情（肤色、组合在长按里），每个都要搜得到中文词。
     val emojiTest = rootProject.file("tools/emoji/emoji-test-18.0.txt")
     val emojiPanel = file("src/main/java/com/kingzcheung/xime/data/EmojiData.kt")
