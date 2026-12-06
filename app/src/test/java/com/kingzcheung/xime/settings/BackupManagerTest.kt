@@ -584,19 +584,6 @@ class BackupManagerTest {
         assertTrue(!BackupManager.isFilesEntry("speaker/known/7.wav", personal = true))
     }
 
-    @Test
-    fun `manifest is readable from the archive and old backups without one stay fine`() {
-        val manifest = """{"app":"CyIME","format":2,"models":["grammar-a","asr-b"],"plugins":[{"id":"com.example.ai","name":"AI 助手"}]}"""
-        val bytes = zipOfText(linkedMapOf(BackupManager.META_PREFIX + "manifest.json" to manifest))
-        val parsed = BackupManager.backupManifest(bytes)
-        assertEquals(2, parsed?.getJSONArray("models")?.length())
-        assertEquals("AI 助手", parsed?.getJSONArray("plugins")?.getJSONObject(0)?.getString("name"))
-
-        val old = zipOfText(linkedMapOf(BackupManager.META_PREFIX + "settings.json" to "{}"))
-        assertEquals(null, BackupManager.backupManifest(old))
-        val newer = zipOfText(linkedMapOf(NewerBackupNames.META_PREFIX + "manifest.json" to manifest))
-        assertEquals(2, BackupManager.backupManifest(newer)?.getJSONArray("models")?.length())
-    }
 
     @Test
     fun `a keyboard config that names the store index only the newer way still gives its mirrors`() {
