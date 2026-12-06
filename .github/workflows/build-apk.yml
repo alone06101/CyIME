@@ -76,11 +76,30 @@ jobs:
       - name: Build Release APK
         run: ./gradlew assembleRelease --no-daemon -x :app:prepareOfflineTranslateLibraries
 
+      - name: Rename APKs with fork marker
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VER="${{ github.event.inputs.version }}"
+          VER="${VER#v}"
+          for f in app/build/outputs/apk/release/*.apk; do
+            base="$(basename "$f" .apk)"
+            abi="$(printf '%s' "$base" | grep -oE '(arm64-v8a|armeabi-v7a|universal|x86_64|x86)$' || true)"
+            [ -n "$abi" ] || continue
+            if [ -n "$VER" ]; then
+              out="CyIME-fork-${VER}-${abi}.apk"
+            else
+              out="${base/CyIME-/CyIME-fork-}.apk"
+            fi
+            cp "$f" "dist/$out"
+          done
+          ls -l dist
+
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
           name: CyIME-release
-          path: app/build/outputs/apk/release/*.apk
+          path: dist/*.apk
           if-no-files-found: error
 
       - name: Create Release
@@ -95,7 +114,7 @@ jobs:
 
             注意：本包的 release 构建带 `-x :app:prepareOfflineTranslateLibraries`，
             **不含离线翻译库**（上游对应下载任务已 404），需要翻译时请在应用内下载或联网使用。
-          files: app/build/outputs/apk/release/*.apk
+          files: dist/*.apk
           draft: false
           prerelease: false
         env:
