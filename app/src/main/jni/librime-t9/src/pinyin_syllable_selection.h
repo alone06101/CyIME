@@ -21,6 +21,8 @@
 #include <rime/menu.h>
 #include <rime/schema.h>
 #include <rime/ticket.h>
+#include "exact_letter_mask.h"
+#include "t9_rail_choice.h"
 
 namespace cyime {
 namespace pinyin_selection {
@@ -176,6 +178,12 @@ inline void ClearLock(rime::Context* context) {
 // appending or removing only the unselected suffix keeps the chosen reading.
 inline void BeforeContextUpdate(rime::Context* context, const rime::Schema* schema) {
   if (!context) return;
+  const auto exact = context->get_property(exact_letter::kProperty);
+  if (!exact.empty()) {
+    const auto updated = !schema || context->get_option("ascii_mode") ? std::string() :
+        exact_letter::AfterEdit(exact, context->input(), context->caret_pos());
+    if (updated != exact) context->set_property(exact_letter::kProperty, updated);
+  }
   const auto value = context->get_property(kProperty);
   if (value.empty()) return;
   Lock lock;
@@ -392,23 +400,69 @@ inline void AppendGraph(const rime::SyllableGraph& part, size_t offset,
   }
 }
 
+// Numeric input can be fuzzy, but the rail already offered those alternate
+// readings. Do not expand a chosen spelling a second time. Preserve every
+// normal reading of the spelling (tones, double-pinyin aliases) and let
+// initials with only abbreviated edges keep their normal completion logic.
+inline void ApplyRailChoice(rime::Context* context, const std::string& input,
+                            size_t segment_start, rime::SyllableGraph* graph) {
+  if (!context || input.empty() || input.front() < 'a' || input.front() > 'z') return;
+  const auto prefix = context->get_property(cyime::kRailChoice);
+  if (prefix.size() <= segment_start || context->input().compare(0, prefix.size(), prefix) != 0 ||
+      (segment_start && prefix[segment_start - 1] != '\'')) return;
+  bool changed = false;
+  for (size_t start = 0; start < input.size() && segment_start + start < prefix.size();) {
+    auto end = input.find('\'', start);
+    if (end == std::string::npos) end = input.size();
+    if (end + segment_start > prefix.size() ||
+        prefix.compare(start + segment_start, end - start, input, start, end - start) != 0) break;
+    const size_t next = end < input.size() ? end + 1 : end;
+    auto from = graph->edges.find(start);
+    if (from != graph->edges.end()) {
+      auto to = from->second.find(next);
+      if (to != from->second.end()) {
+        auto& spellings = to->second;
+        auto exact = [](const auto& item) {
+          return item.second.type == rime::kNormalSpelling && !item.second.is_correction;
+        };
+        if (std::any_of(spellings.begin(), spellings.end(), exact)) {
+          for (auto it = spellings.begin(); it != spellings.end();) {
+            if (exact(*it)) { ++it; continue; }
+            if (!changed) graph->indices.clear();
+            changed = true;
+            it = spellings.erase(it);
+          }
+        }
+      }
+    }
+    start = next;
+  }
+  if (changed) RebuildIndices(graph);
+}
+
 // An explicit syllable boundary must participate BEFORE global pruning. For
 // example ni+n must remain available after choosing ni, even though the normal
 // unselected graph prefers the complete syllable nin and removes that path.
 // Reuse the translator's own builder so completion/correction/strict options
 // are identical; no synthetic delimiter or full-pinyin replacement is written.
-inline size_t BuildGraph(rime::Syllabifier& builder, const std::string& input,
+inline size_t BuildGraph(rime::Syllabifier& builder, const std::string& raw,
                          rime::Prism& prism, rime::Context* context,
                          rime::Schema* schema, size_t segment_start,
                          rime::SyllableGraph* graph,
                          rime::SyllableGraphCache* cache, bool* constrained) {
-  if (constrained) *constrained = false;
+  const auto exact = context ? exact_letter::Segment(context->get_property(exact_letter::kProperty),
+      context->input(), segment_start, raw) : std::string();
+  const auto& input = exact.empty() ? raw : exact;
+  if (constrained) *constrained = !exact.empty();
   Lock lock;
   const size_t active = ReadLock(context, schema, prism, &lock)
       ? ActiveSpans(lock, context->caret_pos()) : 0;
   if (active == 0 || segment_start >= lock.spans[active - 1].end ||
       segment_start + input.size() <= lock.spans.front().start) {
-    return static_cast<size_t>(builder.BuildSyllableGraph(input, prism, graph, cache));
+    const auto consumed = static_cast<size_t>(builder.BuildSyllableGraph(
+        input, prism, graph, exact.empty() ? cache : nullptr));
+    ApplyRailChoice(context, input, segment_start, graph);
+    return consumed;
   }
   if (constrained) *constrained = true;
   const auto fail = [&]() -> size_t {
@@ -421,7 +475,7 @@ inline size_t BuildGraph(rime::Syllabifier& builder, const std::string& input,
   };
   if (segment_start > lock.spans.front().start ||
       lock.spans[active - 1].end > segment_start + input.size() ||
-      context->input().compare(segment_start, input.size(), input) != 0) return fail();
+      context->input().compare(segment_start, raw.size(), raw) != 0) return fail();
   const size_t start = lock.spans.front().start - segment_start;
   // A newly typed delimiter belongs to the preceding graph edge, just as in
   // ordinary Rime syllabification. It need not enlarge the immutable lock span.
@@ -543,8 +597,9 @@ inline std::vector<Option> OptionsAt(rime::Context* context, rime::Schema* schem
   const size_t code_start = SkipDelimiters(context->input(), start, delimiters, caret);
   if (code_start >= caret) return result;
   std::vector<rime::Prism::Match> matches;
-  dictionary->prism()->CommonPrefixSearch(
-      std::string_view(context->input().data() + code_start, caret - code_start), &matches);
+  const auto exact = context->get_property(exact_letter::kProperty);
+  const auto lookup = exact_letter::Lookup(exact, context->input()).substr(code_start, caret - code_start);
+  dictionary->prism()->CommonPrefixSearch(lookup, &matches);
   std::set<std::pair<size_t, rime::SyllableId>> seen;
   // Query the authoritative prism before whole-input pruning: choosing ni from
   // nin is legitimate and locks ni+n rather than making ni disappear from UI.
@@ -606,8 +661,7 @@ inline std::vector<Option> OptionsAt(rime::Context* context, rime::Schema* schem
       builder.PreserveFinalNe();
     if (corrector) builder.EnableCorrection(corrector.get());
     rime::SyllableGraph graph;
-    builder.BuildSyllableGraph(context->input().substr(code_start, caret - code_start),
-                              *dictionary->prism(), &graph);
+    builder.BuildSyllableGraph(std::string(lookup), *dictionary->prism(), &graph);
     auto from = graph.edges.find(0);
     if (from != graph.edges.end()) {
       for (const auto& edge : from->second) {

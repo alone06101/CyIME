@@ -35,9 +35,17 @@ void T9ScriptOptions::LoadT9Options(Config* config, Context* context) {
   if (context) t9_left_context_ = context->get_property("cyime_left_context");
   if (context) t9_neighbors_ = context->get_property("cyime_neighbors");
   if (!config) return;
+  // 九键打字时纠错 (translator/cyime_merged_neighbor_option) reads a different syllable graph on and off: like the
+  // measured key geometry it goes into the decoded cache's key, so sentences decoded before the switch moved are not reused.
+  string merged_option;
+  if (context && config->GetString("translator/cyime_merged_neighbor_option", &merged_option) && !merged_option.empty())
+    t9_neighbors_ += context->get_option(merged_option) ? "\x1f+" : "\x1f-";
   config->GetBool("t9/joint_decoder", &t9_joint_);
   config->GetBool("t9/decoded_cache", &t9_decoded_cache_);
   config->GetBool("t9/sentence_rescore", &t9_sentence_rescore_);
+  // Rescoring runs on each key, even when generating extra sentences waits for a pause.
+  if (t9_joint_ || t9_sentence_rescore_)
+    config->GetDouble("t9/context_weight", &t9_context_weight_);
   {
     // CyLM fills the sentence slot when the schema names its files (cylm/lexicon, cylm/model, optional
     // cylm/model2 and cylm/params). Nothing names them by default, so nothing is loaded.
@@ -213,7 +221,10 @@ string T9ScriptOptions::T9ResolveOnce(const char* type_name, const char* suffix,
   static std::mutex mutex;
   static std::map<string, string> resolved;
   std::lock_guard<std::mutex> lock(mutex);
-  auto& path = resolved[Service::instance().deployer().user_data_dir.string() + '\n' + type_name + '\n' + name];
+  // The model generation is part of the key: after the model files change, a path resolved while the user copy was
+  // missing (to the shared directory) is resolved again.
+  auto& path = resolved[Service::instance().deployer().user_data_dir.string() + '\n' + type_name + '\n' + name + '\n' +
+                        std::to_string(T9NgramModel::Generation())];
   if (path.empty()) {
     const ResourceType type{type_name, "", suffix};
     std::unique_ptr<ResourceResolver> resolver(Service::instance().CreateResourceResolver(type));

@@ -83,11 +83,14 @@ data class KeyboardInputPreferences(
     val cornerHintOpacity: Float = 1f,
     /** 功能键不显示提示字：空格不写方案名，删除键不写上滑的「清空」，重输键不写「重输」；只改显示，滑动照旧（GitHub #11 #60，默认关）。 */
     val hideFunctionKeyHints: Boolean = false,
+    /** 盲打只隐藏打字键的键面，原有大小写、角标和手势设置仍保留。 */
+    val blindTyping: Boolean = false,
     /** 字母键帽一律显示大写（只改显示，输入照旧跟 Shift）；默认关，保持小写。 */
     val uppercaseKeyLabels: Boolean = false,
     /** 像搜狗：中文时字母键显示大写，英文时照 Shift 显示（平时小写），只改显示（默认关）。 */
     val chineseUppercaseKeyLabels: Boolean = false,
     val fixedSymbols: String = "",
+    val keyHighlightEnabled: Boolean = true,
     val keyGlowEnabled: Boolean = false,
     val keyAnimationEnabled: Boolean = false,
     /** 键缝动效（默认关）；各项细调见 [com.kingzcheung.xime.settings.KeyGapLightConfig]。 */
@@ -159,6 +162,11 @@ data class KeyboardInputPreferences(
     val sideSymbols: Map<String, String> = emptyMap(),
     val cursorGesture: CursorGestureMode = if (spaceHold == SpaceHoldAction.CURSOR) CursorGestureMode.SPACE else CursorGestureMode.NONE,
     val neighborCorrection: Boolean = true,
+    /**
+     * 九键打字时纠错（11-30 他要做成开关、标出慢多少，默认关）：不等停顿，打字途中就查按到上下左右的键、多按一下，
+     * 每个词最多纠一处、纠出的词至少两个字。每键要多查很多，见 [T9_TYPING_CORRECTION_KEY]。
+     */
+    val t9TypingCorrection: Boolean = false,
     /** 双拼 26 键邻键纠错，默认关；方案补丁见 SpellingPatches。 */
     val doublePinyinCorrection: Boolean = false,
     /** 双拼 26 键每个键上写出翘舌声母和韵母（双拼键位提示），默认关；见 DoublePinyinKeyHints。 */
@@ -181,7 +189,9 @@ data class KeyboardInputPreferences(
      * 放在这里是为了设置互锁（InputGestureLocks：打字时和「Shift 键分词」都要占 Shift 键）。
      */
     val doublePinyinAuxCode: Boolean = false,
-    /** 中文全拼 26 键中英混输（nihaohello → 你好hello），默认关；见 app/data/cyime_mixed_input.lua。 */
+    /** 统一辅助码总开关（语言与方案 › 辅助码，默认关）：打拼音时「辅」补声调、笔画；选了形码表时也算开着。 */
+    val auxCodeEnabled: Boolean = false,
+    /** 中英混输（zhegefeaturemingtianreviewyixia → 这个feature明天review一下），全拼、双拼、14 键，默认关；见 librime_jni/mixed_input.cc。 */
     val mixedInput: Boolean = false,
     /** 中文全拼 26 键、双拼和九键补出中文生僻字（瀺 chan），默认关；见 app/data/cyime_rare_chars.lua。 */
     val rareCharacters: Boolean = false,
@@ -203,12 +213,17 @@ data class KeyboardInputPreferences(
     val englishAutoSpace: Boolean = false,
     /** 英文键盘打 , . ? ! : ; 后自动补一个空格（别人请求，默认关）；见 service/EnglishAutoSpace.kt。 */
     val englishPunctuationSpace: Boolean = false,
+    /** 英文直接输入打的不是词时给只差一处的常用词（teh → the），默认关；见 association/TypoCorrection.kt。 */
+    val englishTypoCorrection: Boolean = false,
+    /** 英文直接输入单独打的 i 给 I：候选第一个是 I，按空格时改成 I，默认关。 */
+    val englishCapitalI: Boolean = false,
     /** 打 @ 时候选栏给常用邮箱后缀（qq.com、gmail.com），默认开（用户 11-03 要求）；见 service/EmailSuffixes.kt。 */
     val emailSuffixes: Boolean = true,
     /** 网址、邮箱框一进去就是英文（默认开，原有行为）；关掉后沿用当前语言，密码框照旧锁英文。见 service/EditorSessionInputPolicy.kt。 */
     val addressFieldsEnglish: Boolean = true,
-    /** 中文候选在词后面多出对应表情（开心 😄），默认关；Rime 选项 emoji，表情表 opencc/emoji.json（雾凇）。 */
-    val candidateEmoji: Boolean = false,
+    /** 中文候选在词后面多出对应表情（开心 😄），默认开（用户 12-04「表情联想问的人太多了」）；
+     *  Rime 选项 emoji，表情表 opencc/emoji.json（雾凇）。 */
+    val candidateEmoji: Boolean = true,
     /** 打符号名出符号（加号 +、摄氏度 ℃、度 °、平方 ²、西塔 θ），默认开（B 站 11-18：用户以为这些打不出来）；
      *  Rime 选项 cyime_symbol_names，符号表 assets/rime_chinese/opencc/cyime_symbols.txt。只在候选整词等于符号名时追加，不挪原词。 */
     val symbolNames: Boolean = true,
@@ -254,6 +269,11 @@ data class KeyboardInputPreferences(
     val glideTyping: Boolean = false,
     /** 中文全拼、双拼 26 键滑行输入，与英文分开、默认关（用户 10-31：开着英文滑行的老用户不能被带着开）。 */
     val chineseGlideTyping: Boolean = false,
+    /**
+     * 键盘上手写（用户 12-04，默认关）：中文 26 键上一笔划过约一个半键宽就当手写，写完停一下出候选；点按照常打字母。
+     * 和英文/中文滑行、角标上下滑只能三选一（[LetterDragChoice]），开着它时字母键的角标改为长按输入。
+     */
+    val keyboardHandwriting: Boolean = false,
     /** Delete the last syllable of an uncommitted Chinese glide as one unit. */
     val deleteChineseGlideCharacter: Boolean = false,
     /** 导入的自定义编码方案滑行用的编码（方案编号 → 全拼或双拼方案编号，#303），没选的不滑行。 */
@@ -371,6 +391,8 @@ data class KeyboardInputPreferences(
         const val GLIDE_PREVIEW_KEY = "glide_preview"
         /** 新键（11-14），没存过就是开：老用户升级后行为不变。 */
         const val CORNER_SYMBOL_INPUT_KEY = "corner_symbol_input"
+        /** 键盘上手写，见 [keyboardHandwriting]。新键，读不到就是关。 */
+        const val KEYBOARD_HANDWRITING_KEY = "keyboard_handwriting"
         /** 双拼键位提示开关；设置在「双拼方案」页。 */
         const val DOUBLE_PINYIN_KEY_HINTS_KEY = "double_pinyin_key_hints"
         /** 双拼键位提示和角标一起显示；设置在「双拼方案」页。新键，读不到就是关。 */
@@ -383,6 +405,10 @@ data class KeyboardInputPreferences(
         const val ENGLISH_AUTO_SPACE_KEY = "english_auto_space"
         /** 英文标点后自动加空格开关；输入法打标点时读它，改了下一个标点就生效。新键，读不到就是关。 */
         const val ENGLISH_PUNCTUATION_SPACE_KEY = "english_punctuation_space"
+        /** 英文拼错时给正确的词；补全时读它，改了下一个字母就生效。新键，读不到就是关。 */
+        const val ENGLISH_TYPO_CORRECTION_KEY = "english_typo_correction"
+        /** 英文单独的 i 改成 I；补全和按空格时读它。新键，读不到就是关。 */
+        const val ENGLISH_CAPITAL_I_KEY = "english_capital_i"
         /**
          * 打 @ 时给邮箱后缀开关；输入法打 @ 和后面的字时读它。读不到就是开。
          * 1.15.50/51 默认关，存这一页任何开关都会把旧键 email_suffix_candidates 一起写成关；换新键，旧值不再算数。
@@ -392,8 +418,12 @@ data class KeyboardInputPreferences(
         const val ADDRESS_FIELDS_ENGLISH_KEY = "address_fields_english"
         /** 上下滑输入符号的触发距离（#426）。 */
         const val SYMBOL_SWIPE_DP_KEY = "symbol_swipe_dp"
-        /** 候选里显示表情开关；同繁体输出，输入法按键前读它（ImeKeyRouter）。 */
-        const val CANDIDATE_EMOJI_KEY = "candidate_emoji"
+        /**
+         * 候选里显示表情开关；同繁体输出，输入法按键前读它（ImeKeyRouter）。
+         * 12-04 默认由关改开（用户：「表情联想问的人太多了，能不能默认打开」）：旧键 candidate_emoji 存这一页任何开关时
+         * 都被 save() 顺手写成关（原来默认关），只改默认值老用户还是关着；同 email_suffixes 换新键，旧值不再算数。
+         */
+        const val CANDIDATE_EMOJI_KEY = "candidate_emoji_v2"
         const val SWAP_MODE_KEYS_KEY = "swap_mode_keys"
         /** 打符号名出符号开关；同表情，输入法按键前读它（ImeKeyRouter），写 Rime 选项 cyime_symbol_names。
          *  默认由关改开（11-18）只改读不到时的默认：存过的值（包括 save() 顺手写下的旧默认 false）一律照旧，不把关掉的翻回开。 */
@@ -413,6 +443,8 @@ data class KeyboardInputPreferences(
         const val LANGUAGE_KEY_IME_PICKER_KEY = "language_key_ime_picker"
         /** 九键去掉 0 键合并大回车，见 [t9MergeZeroIntoEnter]。新键（11-15），读不到就是关。 */
         const val T9_MERGE_ZERO_ENTER_KEY = "t9_merge_zero_enter"
+        /** 九键打字时纠错，见 [t9TypingCorrection]。新键（11-30），读不到就是关；也是性能表里的 id。 */
+        const val T9_TYPING_CORRECTION_KEY = "t9_typing_correction"
         /** 笔画键盘去掉 0 键合并大回车，见 [strokeMergeZeroIntoEnter]。新键（11-17），读不到就是关。 */
         const val STROKE_MERGE_ZERO_ENTER_KEY = "stroke_merge_zero_enter"
         /** 九键空格上滑输入 0，见 [t9SpaceSwipeUpZero]。新键（11-22），读不到就是关。 */
@@ -422,20 +454,22 @@ data class KeyboardInputPreferences(
         /** 角标不透明度；新键，读不到就是 1（原样）。 */
         const val CORNER_HINT_OPACITY_KEY = "corner_hint_opacity"
         const val HIDE_FUNCTION_KEY_HINTS_KEY = "hide_function_key_hints"
+        const val BLIND_TYPING_KEY = "blind_typing"
         internal val watchedKeys: Set<String> by lazy {
-            setOf(CORNER_SYMBOL_INPUT_KEY, KeyEffectPreferences.GLOW, KeyEffectPreferences.ANIMATION, SettingsPreferences.KEY_SHOW_PRESS_BUBBLE,
+            setOf(CORNER_SYMBOL_INPUT_KEY, KeyEffectPreferences.HIGHLIGHT, KeyEffectPreferences.GLOW, KeyEffectPreferences.ANIMATION, SettingsPreferences.KEY_SHOW_PRESS_BUBBLE,
                 SettingsPreferences.KEY_SHOW_PREEDIT_PREVIEW, SettingsPreferences.KEY_CANDIDATE_SWIPE_EXPAND, SettingsPreferences.KEY_SENTENCE_DRAG_EDIT, SettingsPreferences.KEY_INLINE_PREEDIT_PREVIEW, SettingsPreferences.KEY_PREEDIT_STYLE, SettingsPreferences.KEY_PREEDIT_ALIGN, SettingsPreferences.KEY_INPUT_TEXT_LOCATION,
                 SettingsPreferences.KEY_PREEDIT_BUBBLE_OPACITY, SettingsPreferences.KEY_PREEDIT_TONES,
                 com.kingzcheung.xime.settings.LetterSwipeBindings.CHINESE, com.kingzcheung.xime.settings.LetterSwipeBindings.ENGLISH,
                 com.kingzcheung.xime.settings.LetterSwipeBindings.T9,
-                SettingsPreferences.KEY_SPLIT_KEYBOARD, SettingsPreferences.KEY_SPLIT_RIGHT_G, SettingsPreferences.KEY_FILL_KEYBOARD_BLANK, SettingsPreferences.KEY_WIDE_KEYS, SettingsPreferences.KEY_EVEN_MERGED_KEYS, SettingsPreferences.KEY_NUMBER_ROW, SettingsPreferences.KEY_NUMBER_ROW_FULL_HEIGHT, SettingsPreferences.KEY_NUMBER_PAD_TOP_789, SettingsPreferences.KEY_SPLIT_GAP_PORTRAIT, SettingsPreferences.KEY_SPLIT_GAP_LANDSCAPE, CHINESE_GLIDE_KEY, DELETE_CHINESE_GLIDE_CHARACTER_KEY, com.kingzcheung.xime.glide.ExternalGlideEncodings.KEY, GLIDE_PREVIEW_KEY, ENGLISH_AUTO_SPACE_KEY, ENGLISH_PUNCTUATION_SPACE_KEY, EMAIL_SUFFIXES_KEY, ADDRESS_FIELDS_ENGLISH_KEY, SYMBOL_NAMES_KEY, CHEMICAL_FORMULAS_KEY, GREEK_LETTERS_KEY, CYLM_LONG_ALTERNATIVE_KEY,
-                "space_hold_action", "cursor_gesture_mode", "cursor_hold_seconds", "neighbor_correction", com.kingzcheung.xime.settings.SpellingPatches.DOUBLE_PINYIN_CORRECTION_KEY, MIXED_INPUT_KEY, RARE_CHARACTERS_KEY, TRADITIONAL_OUTPUT_KEY, CANDIDATE_EMOJI_KEY, DATETIME_CANDIDATES_KEY, "symbol_input_mode", "symbol_long_press_seconds", "symbol_long_press_seconds_v2", "cursor_step_dp", "cursor_swipe_lines", "cursor_step_haptic", "cursor_step_sound", "key_text_scale", CORNER_HINT_OPACITY_KEY, HIDE_FUNCTION_KEY_HINTS_KEY, UPPERCASE_KEY_LABELS_KEY, CHINESE_UPPERCASE_KEY_LABELS_KEY, "fixed_symbols",
+                SettingsPreferences.KEY_SPLIT_KEYBOARD, SettingsPreferences.KEY_SPLIT_RIGHT_G, SettingsPreferences.KEY_FILL_KEYBOARD_BLANK, SettingsPreferences.KEY_WIDE_KEYS, SettingsPreferences.KEY_EVEN_MERGED_KEYS, SettingsPreferences.KEY_NUMBER_ROW, SettingsPreferences.KEY_NUMBER_ROW_FULL_HEIGHT, SettingsPreferences.KEY_NUMBER_PAD_TOP_789, SettingsPreferences.KEY_SPLIT_GAP_PORTRAIT, SettingsPreferences.KEY_SPLIT_GAP_LANDSCAPE, CHINESE_GLIDE_KEY, KEYBOARD_HANDWRITING_KEY, DELETE_CHINESE_GLIDE_CHARACTER_KEY, com.kingzcheung.xime.glide.ExternalGlideEncodings.KEY, GLIDE_PREVIEW_KEY, ENGLISH_AUTO_SPACE_KEY, ENGLISH_PUNCTUATION_SPACE_KEY, ENGLISH_TYPO_CORRECTION_KEY, ENGLISH_CAPITAL_I_KEY, EMAIL_SUFFIXES_KEY, ADDRESS_FIELDS_ENGLISH_KEY, SYMBOL_NAMES_KEY, CHEMICAL_FORMULAS_KEY, GREEK_LETTERS_KEY, CYLM_LONG_ALTERNATIVE_KEY,
+                "space_hold_action", "cursor_gesture_mode", "cursor_hold_seconds", "neighbor_correction", T9_TYPING_CORRECTION_KEY, com.kingzcheung.xime.settings.SpellingPatches.DOUBLE_PINYIN_CORRECTION_KEY, MIXED_INPUT_KEY, RARE_CHARACTERS_KEY, TRADITIONAL_OUTPUT_KEY, CANDIDATE_EMOJI_KEY, DATETIME_CANDIDATES_KEY, "symbol_input_mode", "symbol_long_press_seconds", "symbol_long_press_seconds_v2", "cursor_step_dp", "cursor_swipe_lines", "cursor_step_haptic", "cursor_step_sound", "key_text_scale", CORNER_HINT_OPACITY_KEY, HIDE_FUNCTION_KEY_HINTS_KEY, BLIND_TYPING_KEY, UPPERCASE_KEY_LABELS_KEY, CHINESE_UPPERCASE_KEY_LABELS_KEY, "fixed_symbols",
                 JAPANESE_KANJI_KEY, KOREAN_HANJA_KEY, CANTONESE_CHARACTERS_KEY,
                 "fourteen_letter_swipe", "fourteen_letter_swipe_dp", SYMBOL_SWIPE_DP_KEY, "reverse_symbol_swipe", CLEAR_ALL_WHILE_COMPOSING_KEY, CLEAR_BEFORE_CURSOR_ONLY_KEY, SWIPE_DISTANCE_DELETE_KEY, com.kingzcheung.xime.keyboard.DeleteRepeatSpeed.KEY, REVERSE_DELETE_SWIPE_KEY, CLEAR_SWIPE_PERCENT_KEY, JAPANESE_LONG_VOWEL_KEY, "syllable_split_key", "shift_syllable_split", SHIFT_TAP_LOCKS_KEY, "kana_direction_hints", "flick_direction_disc", "flick_direction_disc_v2",
                 "glide_typing", "glide_typing_v2", "letter_long_press_menu", "t9_flick_letters", "t9_glide_typing", "language_key_hold_seconds", "language_key_hold_seconds_v2", LANGUAGE_KEY_IME_PICKER_KEY, "symbol_key_hold_seconds", "t9_candidate_drag_percent", T9_MERGE_ZERO_ENTER_KEY, STROKE_MERGE_ZERO_ENTER_KEY, T9_SPACE_UP_ZERO_KEY,
                 SettingsPreferences.KEY_HANDWRITING_WUBI_HINTS, "qwerty_stagger_mode", "qwerty_stagger_custom", "qwerty_comma_key", "qwerty_period_key", "qwerty_period_key_v2", "bottom_punctuation_swipe_up_v3", SWAP_MODE_KEYS_KEY, com.kingzcheung.xime.service.ENGLISH_SENTENCE_CAPS,
                 DOUBLE_PINYIN_KEY_HINTS_KEY, DOUBLE_PINYIN_KEY_HINTS_WITH_CORNERS_KEY, DOUBLE_PINYIN_SEMICOLON_ON_SHIFT_KEY,
                 com.kingzcheung.xime.settings.SpellingPatches.AUX_CODE_KEY,
+                com.kingzcheung.xime.service.AuxCodeController.ENABLED_KEY,
                 SettingsPreferences.KEY_SWIPE_UP_HINTS_ENABLED, SettingsPreferences.KEY_SWIPE_DOWN_HINTS_ENABLED,
                 *SideSymbolTarget.entries.map { it.prefKey }.toTypedArray(),
                 BOTTOM_LIFT_CURSOR_KEY, VOICE_SWIPE_CANCEL_KEY, EDGE_GESTURE_EXCLUSION_KEY, HANDWRITING_RECOGNIZE_EARLY_KEY,
@@ -457,6 +491,7 @@ data class KeyboardInputPreferences(
             // 数字行或上下角标提示的开关一变，26 键的角标换成那一套（见 CornerVariant）；键盘随后按新设置重画。
             com.kingzcheung.xime.settings.KeysConfigHelper.refreshCornerVariant(context)
             return KeyboardInputPreferences(
+                keyHighlightEnabled = KeyEffectPreferences.highlightEnabled(prefs),
                 keyGlowEnabled = KeyEffectPreferences.glowEnabled(prefs),
                 keyAnimationEnabled = KeyEffectPreferences.animationEnabled(prefs),
                 gapLight = com.kingzcheung.xime.settings.KeyGapLightPreferences.read(prefs),
@@ -520,6 +555,7 @@ data class KeyboardInputPreferences(
                 symbolKeyHoldSeconds = normalizeSymbolKeyHoldSeconds(prefs.getFloat("symbol_key_hold_seconds", 1f)),
                 candidateDragPercent = normalizeCandidateDragPercent(prefs.getFloat("t9_candidate_drag_percent", 50f)),
                 neighborCorrection = prefs.getBoolean("neighbor_correction", true),
+                t9TypingCorrection = prefs.getBoolean(T9_TYPING_CORRECTION_KEY, false),
                 doublePinyinCorrection = prefs.getBoolean(com.kingzcheung.xime.settings.SpellingPatches.DOUBLE_PINYIN_CORRECTION_KEY, false),
                 doublePinyinKeyHints = prefs.getBoolean(DOUBLE_PINYIN_KEY_HINTS_KEY, false),
                 doublePinyinKeyHintsWithCorners = prefs.getBoolean(DOUBLE_PINYIN_KEY_HINTS_WITH_CORNERS_KEY, false),
@@ -528,6 +564,7 @@ data class KeyboardInputPreferences(
                 doublePinyinSemicolonOnShift = prefs.getBoolean(DOUBLE_PINYIN_SEMICOLON_ON_SHIFT_KEY, false),
                 doublePinyinAuxCode = com.kingzcheung.xime.settings.SpellingPatches.AuxCode.of(
                     prefs.getString(com.kingzcheung.xime.settings.SpellingPatches.AUX_CODE_KEY, null)) != null,
+                auxCodeEnabled = com.kingzcheung.xime.service.AuxCodeController.enabled(prefs),
                 mixedInput = prefs.getBoolean(MIXED_INPUT_KEY, false),
                 rareCharacters = prefs.getBoolean(RARE_CHARACTERS_KEY, false),
                 japaneseKanji = splitFromRare(prefs, JAPANESE_KANJI_KEY),
@@ -537,9 +574,11 @@ data class KeyboardInputPreferences(
                 datetimeCandidates = prefs.getBoolean(DATETIME_CANDIDATES_KEY, false),
                 englishAutoSpace = prefs.getBoolean(ENGLISH_AUTO_SPACE_KEY, false),
                 englishPunctuationSpace = prefs.getBoolean(ENGLISH_PUNCTUATION_SPACE_KEY, false),
+                englishTypoCorrection = prefs.getBoolean(ENGLISH_TYPO_CORRECTION_KEY, false),
+                englishCapitalI = prefs.getBoolean(ENGLISH_CAPITAL_I_KEY, false),
                 emailSuffixes = prefs.getBoolean(EMAIL_SUFFIXES_KEY, true),
                 addressFieldsEnglish = prefs.getBoolean(ADDRESS_FIELDS_ENGLISH_KEY, true),
-                candidateEmoji = prefs.getBoolean(CANDIDATE_EMOJI_KEY, false),
+                candidateEmoji = prefs.getBoolean(CANDIDATE_EMOJI_KEY, true),
                 symbolNames = prefs.getBoolean(SYMBOL_NAMES_KEY, true),
                 chemicalFormulas = prefs.getBoolean(CHEMICAL_FORMULAS_KEY, false),
                 greekLetters = prefs.getBoolean(GREEK_LETTERS_KEY, false),
@@ -568,6 +607,7 @@ data class KeyboardInputPreferences(
                 // 分不出是不是用户自己开的，所以只认新键；没有新键就是默认关。
                 glideTyping = prefs.getBoolean("glide_typing_v2", false),
                 chineseGlideTyping = prefs.getBoolean(CHINESE_GLIDE_KEY, false),
+                keyboardHandwriting = prefs.getBoolean(KEYBOARD_HANDWRITING_KEY, false),
                 deleteChineseGlideCharacter = prefs.getBoolean(DELETE_CHINESE_GLIDE_CHARACTER_KEY, false),
                 externalGlideEncodings = com.kingzcheung.xime.glide.ExternalGlideEncodings.parse(
                     prefs.getString(com.kingzcheung.xime.glide.ExternalGlideEncodings.KEY, null)),
@@ -583,6 +623,7 @@ data class KeyboardInputPreferences(
                     .takeIf { it.isFinite() }?.coerceIn(0.8f, 1.6f) ?: DEFAULT_KEY_TEXT_SCALE,
                 cornerHintOpacity = normalizeCornerHintOpacity(prefs.getFloat(CORNER_HINT_OPACITY_KEY, 1f)),
                 hideFunctionKeyHints = prefs.getBoolean(HIDE_FUNCTION_KEY_HINTS_KEY, false),
+                blindTyping = prefs.getBoolean(BLIND_TYPING_KEY, false),
                 uppercaseKeyLabels = prefs.getBoolean(UPPERCASE_KEY_LABELS_KEY, false),
                 chineseUppercaseKeyLabels = prefs.getBoolean(CHINESE_UPPERCASE_KEY_LABELS_KEY, false),
                 handwritingPauseSeconds = normalizeHandwritingPause(pause),
@@ -605,6 +646,7 @@ data class KeyboardInputPreferences(
             .putFloat("symbol_key_hold_seconds", normalizeSymbolKeyHoldSeconds(symbolKeyHoldSeconds))
             .putFloat("t9_candidate_drag_percent", normalizeCandidateDragPercent(candidateDragPercent))
             .putBoolean("neighbor_correction", neighborCorrection)
+            .putBoolean(T9_TYPING_CORRECTION_KEY, t9TypingCorrection)
             .putBoolean(com.kingzcheung.xime.settings.SpellingPatches.DOUBLE_PINYIN_CORRECTION_KEY, doublePinyinCorrection)
             .putBoolean(DOUBLE_PINYIN_KEY_HINTS_KEY, doublePinyinKeyHints)
             .putBoolean(DOUBLE_PINYIN_KEY_HINTS_WITH_CORNERS_KEY, doublePinyinKeyHintsWithCorners)
@@ -619,6 +661,8 @@ data class KeyboardInputPreferences(
             .putBoolean(DATETIME_CANDIDATES_KEY, datetimeCandidates)
             .putBoolean(ENGLISH_AUTO_SPACE_KEY, englishAutoSpace)
             .putBoolean(ENGLISH_PUNCTUATION_SPACE_KEY, englishPunctuationSpace)
+            .putBoolean(ENGLISH_TYPO_CORRECTION_KEY, englishTypoCorrection)
+            .putBoolean(ENGLISH_CAPITAL_I_KEY, englishCapitalI)
             .putBoolean(EMAIL_SUFFIXES_KEY, emailSuffixes)
             .putBoolean(ADDRESS_FIELDS_ENGLISH_KEY, addressFieldsEnglish)
             .putBoolean(CANDIDATE_EMOJI_KEY, candidateEmoji)
@@ -646,6 +690,7 @@ data class KeyboardInputPreferences(
             .putBoolean(CORNER_SYMBOL_INPUT_KEY, cornerSymbolInput)
             .putBoolean("glide_typing", glideTyping)
             .putBoolean(CHINESE_GLIDE_KEY, chineseGlideTyping)
+            .putBoolean(KEYBOARD_HANDWRITING_KEY, keyboardHandwriting)
             .putBoolean(DELETE_CHINESE_GLIDE_CHARACTER_KEY, deleteChineseGlideCharacter)
             .putString(com.kingzcheung.xime.glide.ExternalGlideEncodings.KEY,
                 com.kingzcheung.xime.glide.ExternalGlideEncodings.format(externalGlideEncodings))
@@ -665,6 +710,7 @@ data class KeyboardInputPreferences(
             .putFloat("key_text_scale", keyTextScale.coerceIn(0.8f, 1.6f))
             .putFloat(CORNER_HINT_OPACITY_KEY, normalizeCornerHintOpacity(cornerHintOpacity))
             .putBoolean(HIDE_FUNCTION_KEY_HINTS_KEY, hideFunctionKeyHints)
+            .putBoolean(BLIND_TYPING_KEY, blindTyping)
             .putBoolean(UPPERCASE_KEY_LABELS_KEY, uppercaseKeyLabels)
             .putBoolean(CHINESE_UPPERCASE_KEY_LABELS_KEY, chineseUppercaseKeyLabels)
             .putFloat("handwriting_pause_seconds_v2", normalizeHandwritingPause(handwritingPauseSeconds))

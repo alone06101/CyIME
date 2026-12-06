@@ -82,73 +82,11 @@ fun cyimeEnglishWords(englishTxt: List<String>, rimeIceLines: List<String>, cont
         rows.entries.joinToString("\n", postfix = "\n") { (key, weight) -> key + "\t" + weight }
 }
 
-// 从规范表计算所需读音。一个字可能有多个无调读音。
-fun requiredPinyinRows(standardFile: File): Set<String> {
-    val chars = HashSet<String>()
-    val rows = linkedSetOf<String>()
-    val reading = Regex("[a-z]+")
-    standardFile.forEachLine { line ->
-        if (line.isBlank() || line.startsWith("#")) return@forEachLine
-        val fields = line.split('\t')
-        check(fields.size == 2 && fields[0].codePointCount(0, fields[0].length) == 1 && chars.add(fields[0])) { "Bad standard row: $line" }
-        for (code in fields[1].split(' ')) {
-            check(reading.matches(code) && rows.add(fields[0] + "\t" + code)) { "Bad standard reading: $line" }
-        }
-    }
-    check(chars.size == 8105) { "Expected 8105 standard characters, found " + chars.size }
-    return rows
-}
-
-// 与 librime 的 DictSettings::GetTables 一致，只取主词典和它直接导入的表。
-fun defaultPinyinRows(root: File, required: Set<String>): Set<String> {
-    val rows = HashSet<String>()
-    val scanned = HashSet<String>()
-    fun scan(name: String) {
-        if (!scanned.add(name)) return
-        var body = false
-        var imports = false
-        val children = mutableListOf<String>()
-        File(root, "$name.dict.yaml").forEachLine { line ->
-            if (!body) {
-                val header = line.substringBefore('#').trimEnd()
-                when {
-                    header == "..." -> body = true
-                    name != "rime_ice" || header.isBlank() -> Unit
-                    header == "import_tables:" -> imports = true
-                    imports && (header.trimStart().startsWith("- ")) -> children += header.trim().removePrefix("- ").trim()
-                    header == header.trimStart() -> {
-                        check(!header.startsWith("import_tables:")) { "Unsupported import list in $name" }
-                        imports = false
-                    }
-                    imports -> error("Unsupported import in $name: $header")
-                }
-            } else {
-                val tab = line.indexOf('\t')
-                if (tab in 1..2) {
-                    val next = line.indexOf('\t', tab + 1)
-                    val pair = if (next < 0) line else line.substring(0, next)
-                    if (pair in required) rows += pair
-                }
-            }
-        }
-        check(body) { "Missing dictionary header terminator: $name" }
-        children.forEach { scan(it) }
-    }
-    scan("rime_ice")
-    return rows
-}
-
-
-// 这些排列只改方案标识和名称，生成与校验都要跟随最终的全拼方案。
-val fullPinyinLayouts = mapOf("pinyin_qwjrtk" to "QWJRTK（双拇指）", "pinyin_cyletix10" to "Cyletix10（实验）",
-    "pinyin_colemak" to "Colemak", "pinyin_typewise" to "Typewise")
-
 val prepareChineseDictionaries by tasks.registering {
     group = "build setup"
     inputs.property("revision", chineseRevision)
     inputs.property("sha256", chineseArchiveSha)
     inputs.property("files", chineseTopFiles)
-    inputs.property("fullPinyinLayouts", fullPinyinLayouts)
     inputs.property("qwjrtkPreset", 1)
     inputs.property("cyletix10Preset", 1)
     inputs.property("colemakPreset", 1)
@@ -166,6 +104,9 @@ val prepareChineseDictionaries by tasks.registering {
     // cn_en 没有的混合词（AI漫剧、PPT、PDF），2026-11-13。
     val extraMixedWords = file("data/cyime_mixed_words.tsv")
     inputs.file(extraMixedWords)
+    // 中文里的英文词有多常用（2026-12-04），见 cyime_english_weights.txt。
+    val englishChatMl = file("data/cyime_english_chat_ml.tsv")
+    inputs.file(englishChatMl)
     inputs.property("particleShortcuts", 2)
     inputs.property("meltEngMixedLetterWords", 1)
     inputs.property("pinyinFinalNe", 1)
@@ -174,13 +115,14 @@ val prepareChineseDictionaries by tasks.registering {
     inputs.property("candidateComments", 1)
     inputs.property("cyimeTerms", 3)
     inputs.property("taiwanTraditional", 1)
-    inputs.property("rareCharacters", 4)
+    inputs.property("rareCharacters", 5)
     inputs.property("datetimeHints", 2)
     inputs.property("symbolNames", 1)
     inputs.property("chemicalFormulas", 1)
     inputs.property("greekLetters", 1)
     inputs.property("unicodeCodes", 2)
-    inputs.property("doublePinyinSentences", 1)
+    inputs.property("doublePinyinSentences", 3)
+    inputs.property("doublePinyinCandidatePolicy", 1)
     inputs.property("shortcutOrder", 1)
     inputs.property("englishWordsDictionary", 2)
     inputs.file(file("src/main/assets/english_contractions.txt"))
@@ -218,12 +160,11 @@ val prepareChineseDictionaries by tasks.registering {
     inputs.file(englishMemory)
     val singleSyllable = file("data/cyime_single_syllable.lua")
     inputs.file(singleSyllable)
-    val mixedInput = file("data/cyime_mixed_input.lua")
-    inputs.file(mixedInput)
     val rareChars = file("data/cyime_rare_chars.lua")
     inputs.file(rareChars)
-    val standardFile = file("data/cyime_standard_chars.tsv")
-    inputs.file(standardFile)
+    // 通用规范汉字表 8105 字和规范读音（tools/dictionaries/standard_chars/build_standard_chars.py），缺字门禁用。
+    val standardChars = file("data/cyime_standard_chars.tsv")
+    inputs.file(standardChars)
     // 日文汉字、韩文汉字、粤语字（他 11-20：是什么就叫什么），各自一个默认关的开关，不进主词库也不算生僻字。
     val japaneseKanji = file("data/cyime_japanese_kanji.txt")
     inputs.file(japaneseKanji)
@@ -435,8 +376,6 @@ val prepareChineseDictionaries by tasks.registering {
         englishMemory.copyTo(File(root, "lua/cyime_en_memory.lua"), overwrite = true)
         // One complete syllable (an, ai, en) keeps its single characters ahead of initial-letter words.
         singleSyllable.copyTo(File(root, "lua/cyime_single_syllable.lua"), overwrite = true)
-        // 中英混输（nihaohello → 你好hello），Rime 选项 cyime_mixed_input 打开才出候选；设置默认关。
-        mixedInput.copyTo(File(root, "lua/cyime_mixed_input.lua"), overwrite = true)
         // 生僻字（瀺 chan…），Rime 选项 cyime_rare_chars 打开才出候选；设置默认关。表在下面生成。
         rareChars.copyTo(File(root, "lua/cyime_rare_chars.lua"), overwrite = true)
         // 打希腊字母名出希腊字母（xita → θ），Rime 选项 cyime_greek_letters 打开才插入；设置默认关。
@@ -445,14 +384,23 @@ val prepareChineseDictionaries by tasks.registering {
         shortcutOrder.copyTo(File(root, "lua/cyime_shortcut_order.lua"), overwrite = true)
         val dateLua = File(root, "lua/date_translator.lua")
         val timestampYield = "yield_cand(seg, string.format('%d', current_time))"
+        val dateEntry = "function M.func(input, seg, env)"
         val dateSource = dateLua.readText()
-        check(dateSource.split(timestampYield).size == 2) { "Upstream timestamp translator changed" }
-        dateLua.writeText(dateSource.replace(timestampYield, """
-            if env.engine.context:get_option('_cyime_datetime_off') then return end
+        check(dateSource.split(timestampYield).size == 2 && dateSource.split(dateEntry).size == 2) {
+            "Upstream date translator changed"
+        }
+        dateLua.writeText(dateSource.replace(dateEntry, "$dateEntry\n    if env.engine.context:get_option('_cyime_datetime_off') then return end")
+            .replace(timestampYield, """
             local stamp = Candidate('timestamp', seg.start, seg._end, string.format('%d', current_time), '时间戳')
             stamp.quality = 100
             yield(stamp)
         """.trimIndent().replace("\n", "\n        ")))
+        val lunarLua = File(root, "lua/lunar.lua")
+        val lunarEntry = "function lunar_translator.func( input, seg, env )"
+        val lunarSource = lunarLua.readText()
+        check(lunarSource.split(lunarEntry).size == 2) { "Upstream lunar translator changed" }
+        lunarLua.writeText(lunarSource.replace(lunarEntry,
+            "$lunarEntry\n    if env.engine.context:get_option('_cyime_datetime_off') then return end"))
         // Unicode 码（雾凇 26 键大写 U 加十六进制，U2603 → ☃）：至少 4 位才出字符，U2、U23 这类不会被空格换成控制符、#；
         // 「再打一位」的 16 个字只列手机字体有的：基本平面（U260 → ☀☁☂☃…）和表情（U1f60 → 😀😁😂…）；
         // 别的 5 位码（U2603 后面的扩展 B 汉字、U62fc 后面的未分配码位）手机上是方框，不列。
@@ -704,6 +652,46 @@ val prepareChineseDictionaries by tasks.registering {
             "  translators: [table_translator]\n" +
             "speller:\n  alphabet: \"zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA\"\n  algebra: []\n" +
             "translator:\n  dictionary: cyime_cn_en\n  enable_completion: true\n  enable_sentence: false\n")
+        // How common each English word and mixed word is in Chinese text, on the Chinese dictionary's scale (2026-12-04,
+        // 他：「应该区分常用中英文 比如bug都在 不过 前面 这种就不合理 但是ok这种中文也常用的应该在前面」「中英混输就应该控制那些
+        // 不常用的词 就不能打出来」). cyime_candidate_policy reads it (candidate_policy.cc, EnglishWeight): with 中英混输
+        // off a Chinese layout lists only common ones, and an English word typed in full goes up past guessed Chinese
+        // abbreviations only while they are less common than it (bug stays after 不过, ok goes before 偶看).
+        // English: data/cyime_english_chat_ml.tsv (word model counts of English written next to Chinese,
+        // tools/ime_lab/english_chat_ml.py), weight exp(ML + zh_scale). Mixed words: the weights above (public corpus
+        // counts). The IME's own words (data/cyime_mixed_words.tsv: CyIME, PDF, UU远程) always count as common.
+        // Common = at least the median weight of base.dict's two-character words (a word as common as a typical
+        // Chinese word). Words not listed (en_ext's brand names, which the word model does not count) are not
+        // measured, and keep their old place.
+        run {
+            val lines = englishChatMl.readLines()
+            val scale = lines.first { it.startsWith("#! zh_scale\t") }.substringAfter('\t').trim().toDouble()
+            val twoCharWeights = mutableListOf<Long>()
+            var body = false
+            File(root, "cn_dicts/base.dict.yaml").forEachLine { line ->
+                if (line.trim() == "...") { body = true; return@forEachLine }
+                val f = line.split('\t')
+                if (body && f.size == 3 && f[0].codePointCount(0, f[0].length) == 2 && f[0].all { Character.isIdeographic(it.code) })
+                    f[2].toLongOrNull()?.let { twoCharWeights += it }
+            }
+            check(twoCharWeights.size > 100000) { "base.dict.yaml two-character words missing" }
+            twoCharWeights.sort()
+            val common = twoCharWeights[twoCharWeights.size / 2]
+            val weights = linkedMapOf<String, Long>()
+            fun put(text: String, weight: Long) = weights.merge(text.lowercase(java.util.Locale.ROOT), maxOf(1L, weight), ::maxOf)
+            lines.filter { it.isNotBlank() && !it.startsWith("#") }.forEach { line ->
+                val f = line.split('\t')
+                put(f[0], Math.round(Math.exp(f[1].toDouble() + scale)))
+            }
+            mixedWeights.forEach { (text, weight) -> put(text, weight) }
+            extraMixed.forEach { put(it[0], maxOf(mixedWeight(it[0]), common)) }
+            check((weights["ok"] ?: 0) >= common && (weights["b站"] ?: 0) >= common && (weights["meeting"] ?: common) < common) {
+                "English chat weights rescaled: ok ${weights["ok"]}, B站 ${weights["b站"]}, meeting ${weights["meeting"]}, common $common"
+            }
+            File(root, "cyime_english_weights.txt").writeText(
+                "# 中文里英文词、中英混合词有多常用（和雾凇中文词同一把尺子），由 prepareChineseDictionaries 生成。\n" +
+                "#! common\t$common\n" + weights.entries.joinToString("\n", postfix = "\n") { it.key + "\t" + it.value })
+        }
         File(root, "cyime_t9_english.dict.yaml").writeText(
             "# Generated from bundled rime-ice en_dicts; licenses retained alongside sources.\n" +
             "---\nname: cyime_t9_english\nversion: \"1\"\nsort: by_weight\n...\n" +
@@ -836,7 +824,11 @@ val prepareChineseDictionaries by tasks.registering {
             // Sixteen cost 14.5% of a key (exact instruction counts; 21.8% before Poet::MakeSentences stopped
             // rebuilding each line's context for every word), and the whole 2026-11-17 batch together is still 5.8%
             // under the engine it replaces.
-            "  max_sentences: 16\n  sentence_cutoff_threshold: 100\n" +
+            // 32 since 2026-11-28 (16 before): the word model only sees the sentences Rime makes by dictionary weight,
+            // and the right one was often ranked 17th or lower. tune-1127 (6457 SMS clauses, v10c, PC engine): first
+            // choice 4963 -> 4990 on full pinyin, 4973 -> 4999 on double pinyin (30 gained, 3 lost); per key +8% (64: +42
+            // sentences for +39% a key, 128: +45 for +92%).
+            "  max_sentences: 32\n  sentence_cutoff_threshold: 100\n" +
             // Sentences of short input (four syllables at most) choose from two words per span, not one: liangkuaile
             // could only be 两块 + 了, 凉快 never reached a sentence. And after the four n-best, four more whose words
             // before the last differ (the n-best is often one word with four last characters: 语言过 语言国 语言果
@@ -866,10 +858,13 @@ val prepareChineseDictionaries by tasks.registering {
             .lineSequence().filterNot { it.contains("- lua_filter@*long_word_filter") || it.contains("- lua_translator@*force_gc") }
             .flatMap { if (it.contains("- lua_filter@*autocap_filter")) sequenceOf(it, "    - lua_filter@*cyime_shortcut_order", "    - lua_filter@*cyime_acronym_filter",
                 "    - lua_filter@*cyime_single_syllable", "    - lua_filter@*cyime_en_memory")
-                else if (it == "    - script_translator") sequenceOf(it, "    - lua_translator@*cyime_mixed_input",
+                // 中英混输 (zhegefeaturemingtianreviewyixia → 这个feature明天review一下): the engine's cyime_mixed_input
+                // translator and cyime_mixed_order filter (librime_jni/mixed_input.cc), Rime option cyime_mixed_input,
+                // default off. The same two in double pinyin below and in the 14-key schemas (assets/rime_chinese).
+                else if (it == "    - script_translator") sequenceOf(it, "    - cyime_mixed_input",
                     "    - lua_translator@*cyime_rare_chars") else sequenceOf(it) }
             .joinToString("\n")
-            .replace("  filters:\n", "  filters:\n    - cyime_candidate_policy\n")
+            .replace("  filters:\n", "  filters:\n    - cyime_candidate_policy\n    - cyime_mixed_order\n")
             // ü after n and l is typed v, as pinyin writes it (nv 女, lv 绿, nve 虐); nu and lu read only nu and lu.
             // From 11-03 to 12-01 nü and lü also read nu and lu as a fuzzy spelling, and since the fuzzy reading
             // counted as typed, nu showed 女 before 怒 努 and nuer 女儿 before 努尔 (26-key only).
@@ -907,6 +902,16 @@ val prepareChineseDictionaries by tasks.registering {
             // choice overturned by a fixed rule, Rime's weight the largest of them. 6457 clauses, this alone: 45 fixed,
             // 16 broken; with sixteen sentences 141 / 47.
             "  ngram_sentence_start: false\n  rescore_rime_weight: 0.15\n  ngram_eos_weight: 0\n  ngram_user_weight: 0.3\n" +
+            // 2026-12-04 停一下后让词组模型自己再拼句（同 14 键 model_sentences_on_pause）：打字途中 Rime 按词库权重拼句，词组模型
+            // 只在那几句里挑，它会选对的那句常常不在里面（首选错的 485 句里 108 句）。只在停顿后算一次，每个键的候选和耗时不变。
+            // 云端 3ec5d6b + v10d：tune 每 3 句取 1 句 2153 句首选 1668 → 1682（修好 14、改坏 0），hot 840 句 546 → 558（13/1）；
+            // 4 / 8 / 16 句结果相同。reading_table 给拼句用（少见读音扣分，否则 kuai 会拼出「会」）。
+            "  model_sentences: 4\n  model_sentences_on_pause: true\n  model_sentences_rime_weight: 0.15\n  reading_table: cyime_readings\n" +
+            // 2026-12-04 上文（光标前已上屏的字，同九键）：整句重排时句子的分数往「接在上文后」的分数挪一半。输入框空着或上文以
+            // 标点结尾 = 句首。云端 3ec5d6b + v10d：接真上文 tune 2000 句首选 +17（18/1），另 1146 句 +7（11/4）；空输入框
+            // 2153 句 +9（10/1）；上文和这句无关（最坏）1146 句 −6（1/7）。1.0 改坏更多，0.3 改好更少。只打声母不用上文
+            // （yggd 有关规定，必过表 1393 条不变）。每键耗时中位、p90 变化 ≤0.05 ms。0 = 不用。
+            "  context_weight: 0.5\n" +
             // tail_correction_margin: a slip in the last syllable (nihso 你好, jintisn 今天, xiexir 谢谢) leads the typed
             // abbreviations when the corrected sentence beats them by this margin (ln units; ln 20 like the other typo gates).
             // 11-11 tablet: the typed readings 你受 / 近体是你 / 歇息人 came first. To be swept on the computer (0 = off).
@@ -961,6 +966,9 @@ val prepareChineseDictionaries by tasks.registering {
             // one slip correction out of the first three, 4.0 none; 42 first choices gained (我妈/我吗, 又/有, 再/在).
             // 3.0 since 2026-11-17, with sixteen sentences and rescore_rime_weight 0.15: 6457 real SMS clauses 149 fixed
             // and 46 broken (4.0: 141 / 47; 0: 185 / 72); 26-key must-pass 1193: 996 pass (993 before), none broken.
+            // 2.0 was tried on 2026-11-28 with thirty-two sentences (tune-1127 first choice +9 on full and double pinyin,
+            // 11 gained, 2 lost; 1.0: 25 gained, 9 lost) and taken back the same day: the must-pass row 只输入声母 gave
+            // 只输入圣母 (lexicon_regression with the word model 1235 of 1507 at 2.0, 1236 at 3.0, no other row moved).
             "  near_homophone_penalty: 3.0\n" +
             // final_g_word_margin: a dictionary word read with the final g added (cyime_final_g_correction) leads the
             // sentence of the typed letters when the word model finds it more likely by this margin (ln 100, the
@@ -984,18 +992,19 @@ val prepareChineseDictionaries by tasks.registering {
             // With CyLM started while Rime builds its sentence most keys find it done; a key waits at most 6 ms.
             "  budget_ms: 6\n"
         check(baseSchema.contains("cyime_neighbor_correction: true"))
-        check(baseSchema.contains("    - lua_translator@*cyime_mixed_input\n    - lua_translator@*cyime_rare_chars\n")) {
+        check(baseSchema.contains("    - cyime_mixed_input\n    - lua_translator@*cyime_rare_chars\n")) {
             "Upstream rime_ice translator list changed"
         }
         // The 14-key and 注音 schemas (assets/rime_chinese) repeat these sentence rules; keep them the same list.
-        for (schema in listOf("pinyin_14jian", "double_pinyin_flypy_14jian", "cyime_zhuyin")) check(file("src/main/assets/rime_chinese/$schema.schema.yaml").readText()
-            .contains("  sentence_position_final_only: [${particles.joinToString(", ")}]\n")) {
+        // Compare complete lines so Windows checkouts and files without a final newline work too.
+        for (schema in listOf("pinyin_14jian", "double_pinyin_flypy_14jian", "cyime_zhuyin")) check(file("src/main/assets/rime_chinese/$schema.schema.yaml").readLines()
+            .contains("  sentence_position_final_only: [${particles.joinToString(", ")}]")) {
             "$schema.schema.yaml sentence_position_final_only differs from app/data particle lists"
         }
         // The nine-key decoder's sentence-final particles (t9/final_particles) are the same list without measure words.
         val finalOnly = finalParticles.readLines().map { it.trim() }.filter { it.isNotEmpty() && !it.startsWith("#") }
-        check(file("src/main/assets/rime_chinese/t9_pinyin.schema.yaml").readText()
-            .contains("  final_particles: [${finalOnly.joinToString(", ")}]\n")) {
+        check(file("src/main/assets/rime_chinese/t9_pinyin.schema.yaml").readLines()
+            .contains("  final_particles: [${finalOnly.joinToString(", ")}]")) {
             "t9_pinyin.schema.yaml final_particles differs from ${finalParticles.name}"
         }
         val omissionId = "cyime_omission"
@@ -1073,12 +1082,7 @@ val prepareChineseDictionaries by tasks.registering {
             "\nfull_pinyin:\n  offer_homophone_tails: true\n" +
             "\ncyime_omission_schema: $omissionId\ncyime_edit_schema: cyime_letter_swap\n" +
             "\ncyime_particle_shortcuts:\n  __include: cyime_particle_shortcuts:/common\n  alphabet: abcdefghijklmnopqrstuvwxyz\n  selected_tail: true\n"
-        val traditionalFilter = Regex("(?m)^    - simplifier@traditionalize\\b")
-        check(traditionalFilter.findAll(fullPinyinSchema).count() == 1) { "Upstream full-pinyin filter order changed" }
-        val finalFullPinyinSchema = traditionalFilter.replace(fullPinyinSchema) {
-            "    - lua_filter@*cyime_rare_chars*standard\n" + it.value
-        }
-        File(root, "rime_ice.schema.yaml").writeText(finalFullPinyinSchema)
+        File(root, "rime_ice.schema.yaml").writeText(fullPinyinSchema)
         val doublePinyin = File(root, "double_pinyin_flypy.schema.yaml")
         // Manual syllable split ' (Shift/comma split keys): a' o' e' are 啊 哦 额, any other single key + ' is the
         // syllables that key starts (v'vs 这种). Spellings carry the ', so input without it is unchanged; same rules
@@ -1100,8 +1104,75 @@ val prepareChineseDictionaries by tasks.registering {
         val flypyCnEn = "\ncn_en:\n  dictionary: \"\"\n  user_dict: en_dicts/cn_en_flypy\n  db_class: stabledb\n" +
             "  enable_completion: true\n  enable_sentence: false\n  initial_quality: 0.5\n"
         check(doublePinyin.readText().split(flypyCnEn).size == 2) { "Upstream double_pinyin_flypy cn_en changed" }
+        // 2026-12-04 他定（B站：小鹤 uu'yr'ig 没有 uu远程，「自己打的……下次并不会被记住」）：双拼的混合词表原来就是上面
+        // 雾凇的 cn_en_flypy（只读 stabledb），选过也不记，data/cyime_mixed_words.tsv 补的词也只进全拼。现在和全拼的
+        // cyime_cn_en 一样编成带用户词典的 cyime_cn_en_flypy：雾凇那份的词和码，加补的词（码按小鹤编），权重同全拼
+        // (mixedWeight)。stabledb 的条目自带 exp(weight) = 0.5（上面「total 1.0 / 2.1」），编译词典的条目只有
+        // exp(log 概率) ≈ 0，所以 initial_quality 1.6 → 2.1，和以前同一档；混合词之间改由语料权重排，选过的往前。
+        // 生成的双拼方案（首道、自然码……）由 DoublePinyinScheme.cnEnDict 按各自键位转一份 cyime_cn_en_<方案>。
+        val flypyCnEnDict = "cyime_cn_en_flypy"
         doublePinyin.writeText(doublePinyin.readText().replace(flypyCnEn,
-            flypyCnEn.replace("initial_quality: 0.5", "initial_quality: 1.6")))
+            "\ncn_en:\n  dictionary: $flypyCnEnDict\n  enable_user_dict: true\n" +
+            "  enable_completion: true\n  enable_sentence: false\n  initial_quality: 2.1\n"))
+        run {
+            // 全拼音节 → 小鹤双拼两键（零声母：单韵母双写 aa oo ee，两字母韵母照写，ang eng 写 ah eg）。
+            val flypyFinals = mapOf("iu" to "q", "ei" to "w", "uan" to "r", "van" to "r", "ue" to "t", "ve" to "t",
+                "un" to "y", "vn" to "y", "u" to "u", "i" to "i", "uo" to "o", "o" to "o", "ie" to "p", "a" to "a",
+                "ong" to "s", "iong" to "s", "ai" to "d", "en" to "f", "eng" to "g", "ang" to "h", "an" to "j",
+                "ing" to "k", "uai" to "k", "iang" to "l", "uang" to "l", "ou" to "z", "ia" to "x", "ua" to "x",
+                "ao" to "c", "ui" to "v", "v" to "v", "in" to "b", "iao" to "n", "ian" to "m", "e" to "e")
+            fun flypy(syllable: String): String? {
+                val zero = mapOf("a" to "aa", "o" to "oo", "e" to "ee", "ang" to "ah", "eng" to "eg")
+                if (syllable.first() in "aoe") return zero[syllable] ?: syllable.takeIf { it.length == 2 }
+                val initial = listOf("zh" to "v", "ch" to "i", "sh" to "u").firstOrNull { syllable.startsWith(it.first) }
+                val head = initial?.second ?: syllable.take(1)
+                val rest = syllable.drop(initial?.first?.length ?: 1)
+                return flypyFinals[rest]?.let { head + it }
+            }
+            // 补的词：字母照写（大小写同雾凇两行：照词里的写一行、全小写一行），汉字按它在全拼码里的读音转两键。
+            fun flypyCode(text: String, code: String): String? {
+                val points = text.codePoints().toArray()
+                fun walk(i: Int, at: Int): String? {
+                    if (i == points.size) return if (at == code.length) "" else null
+                    val c = points[i]
+                    if (c < 128 && Character.isLetter(c)) {
+                        if (at >= code.length || code[at] != Character.toLowerCase(c.toChar())) return null
+                        return walk(i + 1, at + 1)?.let { c.toChar() + it }
+                    }
+                    for (s in hanReadings[c].orEmpty().sortedByDescending { it.length })
+                        if (code.startsWith(s, at)) { val two = flypy(s) ?: continue; walk(i + 1, at + s.length)?.let { return two + it } }
+                    return null
+                }
+                return walk(0, 0)
+            }
+            val rows = linkedSetOf<String>()
+            File(root, "en_dicts/cn_en_flypy.txt").readLines().forEach { line ->
+                if (line.startsWith("#")) return@forEach
+                val f = line.split('\t')
+                if (f.size < 2 || f[0].isBlank() || f[1].isBlank()) return@forEach
+                rows.add(f[0] + "\t" + f[1] + "\t" + mixedWeight(f[0]))
+            }
+            val known = rows.map { it.substringBefore('\t') }.toSet()
+            for ((text, code) in extraMixed.map { it[0] to it[1] }) {
+                if (text in known || text.none { Character.isIdeographic(it.code) }) continue
+                val typed = flypyCode(text, code) ?: error("data/cyime_mixed_words.tsv: $text $code has no 小鹤 code")
+                for (variant in listOf(typed, typed.lowercase(java.util.Locale.ROOT)).distinct())
+                    rows.add(text + "\t" + variant + "\t" + mixedWeight(text))
+            }
+            check(rows.any { it.startsWith("B站\tbvj\t") } && rows.any { it.startsWith("UU远程\tuuyrig\t") }) {
+                "Double pinyin mixed words missing"
+            }
+            File(root, "$flypyCnEnDict.dict.yaml").writeText(
+                "# Generated from bundled rime-ice en_dicts/cn_en_flypy.txt and data/cyime_mixed_words.tsv.\n" +
+                "---\nname: $flypyCnEnDict\nversion: \"1\"\nsort: by_weight\n...\n" + rows.joinToString("\n", postfix = "\n"))
+            File(root, "$flypyCnEnDict.schema.yaml").writeText(
+                "# Internal compilation dependency, not a user-visible input mode.\n" +
+                "schema:\n  schema_id: $flypyCnEnDict\n  name: 双拼中英混合词依赖\n  version: \"1\"\n" +
+                "engine:\n  processors: [speller, selector, express_editor]\n  segmentors: [abc_segmentor]\n" +
+                "  translators: [table_translator]\n" +
+                "speller:\n  alphabet: \"zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA\"\n  algebra: []\n" +
+                "translator:\n  dictionary: $flypyCnEnDict\n  enable_completion: true\n  enable_sentence: false\n")
+        }
         // enable_correction: upstream flypy has no such line, so the replace below never applied and double pinyin had
         // no corrector at all. With it on, the keyboard decides: 双拼邻键纠错 on sends its layout (full correction), off
         // sends it marked "~;" so only a pair that spells nothing is corrected (wp for wo had no candidate at all).
@@ -1125,26 +1196,43 @@ val prepareChineseDictionaries by tasks.registering {
             "  sentence_char_homophones: 4\n  sentence_position_penalty: -2.0\n" +
             "  sentence_position_final_only: [${particles.joinToString(", ")}]\n" +
             "  sentence_position_initial_only: [把, 被]\n" +
-            "  max_sentences: 16\n  sentence_cutoff_threshold: 100\n" +
+            "  max_sentences: 32\n  sentence_cutoff_threshold: 100\n" +
             "  sentence_word_homophones: 2\n  sentence_word_max_syllables: 4\n  sentence_other_prefixes: 4\n" +
             "  sentence_near_homophone_margin: 3.5\n  sentence_short_max_sentences: 32\n")
-            .replace("  filters:\n", "  filters:\n    - cyime_candidate_policy\n")
+            .replace("  filters:\n", "  filters:\n    - cyime_candidate_policy\n    - cyime_mixed_order\n")
             // No force_gc translator, as in full pinyin above.
             .also { check(it.contains("\n    - lua_translator@*force_gc")) { "Upstream double_pinyin_flypy translator list changed" } }
             .also { check(it.contains("\n    - lua_filter@*autocap_filter")) { "Upstream double_pinyin_flypy filter list changed" } }
             // English memory as in full pinyin (11-25 他：双拼里打过的 Abc123 也要能补全): the letters typed are the word's.
             .lineSequence().filterNot { it.contains("- lua_translator@*force_gc") }
-            .flatMap { if (it.contains("- lua_filter@*autocap_filter")) sequenceOf(it, "    - lua_filter@*cyime_en_memory") else sequenceOf(it) }
+            .flatMap { if (it.contains("- lua_filter@*autocap_filter")) sequenceOf(it, "    - lua_filter@*cyime_en_memory")
+                // 中英混输 as in full pinyin above.
+                else if (it == "    - script_translator") sequenceOf(it, "    - cyime_mixed_input") else sequenceOf(it) }
             .joinToString("\n")
             .let { withUserPhraseForms(withGreekLetters(withChemicalFormulas(withSymbolNames(withDatetimeHints(it))))) }
             // 生僻字 also for double pinyin (GitHub #72, same default-off switch): the Lua translator maps the two keys
             // through this scheme's preedit_format; DoublePinyinScheme copies both lines into every generated scheme.
+            // menu_prefixes (2026-11-27): the first sentence cut at its word boundaries, as full pinyin since 11-23.
+            // Cloud host engine, 108 lexicon, public small model, 924 sentences typed clean (hot set both halves,
+            // everyday clauses, daily chat): first choice 0 changes; fewest picks to finish a sentence with the first
+            // 8 candidates shown 1393 -> 1258, four or more picks 88 -> 40 sentences, not finished within those 8
+            // 34 -> 38 (the dictionary words of the first letters move back three places; first 5 shown: 71 -> 104).
             .let { schema ->
                 check(schema.split("    - script_translator\n").size == 2) { "Upstream double_pinyin_flypy translator list changed" }
                 schema.replace("    - script_translator\n", "    - script_translator\n    - lua_translator@*cyime_rare_chars\n") +
                     "\ncyime_rare_double_pinyin: true\n" +
                     "\nt9:\n  sentence_rescore: true\n  rescore_keys_per_syllable: 2\n  ngram_model: t9_ngram\n" +
-                    "  ngram_sentence_start: false\n  rescore_rime_weight: 0.15\n  near_homophone_penalty: 3.0\n"
+                    "  ngram_sentence_start: false\n  rescore_rime_weight: 0.15\n  near_homophone_penalty: 3.0\n" +
+                    "  menu_prefixes: 3\n" +
+                    // 2026-12-04 停顿后让词组模型自己再拼句，同全拼（上面 26 键 t9 段）；拼句设置值同 26 键。云端 3ec5d6b + v10d：
+                    // tune 双拼 2153 句首选 1666 → 1680（修好 14、改坏 0）。每个键的候选和耗时不变。
+                    "  model_sentences: 4\n  model_sentences_on_pause: true\n  model_sentences_rime_weight: 0.15\n" +
+                    "  joint_requires_ngram: true\n  source_budget: 16\n  pool_budget: 16\n  dictionary_beam: 64\n  sentence_beam: 8\n" +
+                    "  result_budget: 12\n  spelling_penalty: 0\n  word_penalty: 8.0\n  whole_input_phrases: 16\n" +
+                    "  prefer_user_entries: true\n  ngram_dictionary_prior: 0.02\n  reading_table: cyime_readings\n" +
+                    // 2026-12-04 上文同全拼（上面 26 键 t9 段 context_weight）。小鹤：接真上文 2000 句 +17（18/1），另 1146 句
+                    // +7（11/4）；空输入框 2153 句 +9（10/1）；上文无关 1146 句 −5（1/6）。其他双拼方案由这份生成，同用此值。
+                    "  context_weight: 0.5\n"
             })
         // Double pinyin after a pause (2026-11-16): one key left out, a key pressed twice, two keys swapped. A helper
         // prism spells every two-key code those ways as well; it is read only after a pause, and candidate_policy.cc
@@ -1164,7 +1252,8 @@ val prepareChineseDictionaries by tasks.registering {
             "speller:\n  alphabet: zyxwvutsrqponmlkjihgfedcba\n  delimiter: \" '\"\n  algebra:\n" + flypyAlgebra +
             listOf("\$1", "\$2", "\$1\$1\$2", "\$1\$2\$2", "\$2\$1").joinToString("") { "    - fuzz/^([a-z])([a-z])\$/$it/\n" })
         check(doublePinyin.readText().split("  dependencies:\n").size == 2) { "Upstream double_pinyin_flypy dependencies changed" }
-        doublePinyin.writeText(doublePinyin.readText().replace("  dependencies:\n", "  dependencies:\n    - $pauseId\n") +
+        doublePinyin.writeText(doublePinyin.readText().replace("  dependencies:\n", "  dependencies:\n    - $pauseId\n    - $flypyCnEnDict\n") +
+            "\ncyime:\n  candidate_policy: true\n" +
             "\ncyime_omission_schema: $pauseId\n\ncyime_pause_correction:\n  margin: 3.0\n  max_keys: 24\n")
         // 14-key full pinyin after a pause (2026-11-20, 九键14键纠错方案 A): 14 keys had no correction at all. The input
         // is merged keys (QETUOADGJZCB, l and m alone), so this prism spells every syllable with merged keys only and
@@ -1187,8 +1276,9 @@ val prepareChineseDictionaries by tasks.registering {
             append("    - xform/^~//\n")
         })
         // Built-in letter arrangements (settings/BuiltinLetterLayouts.kt): same schema, own ID and name.
-        for ((id, name) in fullPinyinLayouts) {
-            File(root, "$id.schema.yaml").writeText(finalFullPinyinSchema
+        for ((id, name) in listOf("pinyin_qwjrtk" to "QWJRTK（双拇指）", "pinyin_cyletix10" to "Cyletix10（实验）",
+                "pinyin_colemak" to "Colemak", "pinyin_typewise" to "Typewise")) {
+            File(root, "$id.schema.yaml").writeText(fullPinyinSchema
                 .replace("schema_id: rime_ice", "schema_id: $id")
                 .replace("name: 雾凇拼音", "name: $name"))
         }
@@ -1240,9 +1330,33 @@ val prepareChineseDictionaries by tasks.registering {
         // upstream's large table 41448.dict.yaml (Unihan kMandarin + zdic readings) ships disabled. Importing all of
         // it cost the nine-key replay +140% dictionary entries per key at the same first candidates, so the
         // characters 8105 lacks go to cyime_rare.txt instead, read by lua/cyime_rare_chars.lua for full-pinyin 26 keys,
-        // nine keys (t9_pinyin.schema.yaml), double pinyin and 14 keys (2026-11-02) only while its switch is on (default off; 槻 gui 2026-10-31 too). Only the BMP (URO and Ext A, about 18,000): most Android fonts
-        // have no glyphs for Ext B and beyond, which would show as empty boxes. Only readings 8105 already has (drops
-        // 黁 nun). The large table itself is no longer bundled: the generated list is about half its size.
+        // nine keys, double pinyin and 14 keys only while its switch is on. Keep newer extensions even if
+        // the build JDK predates them. Android checks the actual font when installing these assets.
+        // 常用字几乎不用的读音（他 11-29：九键打 de ni 首选成了「怎么做的呢」，呢 在 8105 里读 ni 的权重是 9，读 ne 的是
+        // 150 万）：一个字的某个读音不到这个字最常用读音的万分之一，整句拿它凑字只会凑出没打的那个音。挪出主词库，和下面
+        // 大字表的少见读音一样跟生僻字开关走（默认关）。词里的读音在词库里（呢喃 ni nan、呢子），不受影响。
+        val faintReadings = ArrayList<String>()
+        run {
+            val charTable = File(root, "cn_dicts/8105.dict.yaml")
+            val lines = charTable.readLines()
+            var inBody = false
+            val rows = lines.map { line ->
+                if (!inBody) { inBody = line.trimEnd() == "..."; null }
+                else line.split('\t').takeIf { !line.startsWith("#") && it.size >= 3 && it[2].trim().toLongOrNull() != null }
+            }
+            val best = HashMap<String, Long>()
+            rows.forEach { f -> if (f != null) best.merge(f[0], f[2].trim().toLong()) { x, y -> maxOf(x, y) } }
+            val kept = lines.filterIndexed { i, _ ->
+                val f = rows[i]
+                val faint = f != null && f[2].trim().toLong() * 10000 < best.getValue(f[0])
+                if (faint) faintReadings += f!![0] + "\t" + f[1]
+                !faint
+            }
+            check("呢\tni" in faintReadings && "了\tliao" !in faintReadings && faintReadings.size in 100..400) {
+                "8105 faint readings changed: ${faintReadings.size}"
+            }
+            charTable.writeText(kept.joinToString("\n", postfix = "\n"))
+        }
         val common = HashSet<String>()
         val commonCodes = HashSet<String>()
         val commonReadings = HashMap<String, MutableSet<String>>()
@@ -1304,44 +1418,77 @@ val prepareChineseDictionaries by tasks.registering {
                 fields[1] !in commonReadings.getValue(fields[0]) && line != "雫\tna"
         }.distinct()
         check(rareReadings.any { it == "谜\tmei" } && rareReadings.size in 300..2000) { "Upstream readings changed: ${rareReadings.size}" }
+        // 缺字门禁（他 12-01：手写、打字补了还缺）：通用规范汉字表 8105 字的每个规范读音（data/cyime_standard_chars.tsv，
+        // 《通用规范汉字字典》）都要不开生僻字开关就能打出来。8105 字表里没有的规范读音（上面挪走的 单 shan、识 zhi、
+        // 行 heng、尉 yu，雾凇本来就没收的 嗯 ng、呣 m）写进 cyime_standard_readings.txt，lua/cyime_rare_chars.lua 一直补：
+        // 只在整段输入正好是这个读音（组词时是开头那个读音）时补成单字候选，排在同音字后面，不进整句，所以不会再出
+        // 上面「怎么做的呢」那种整句拿它凑字的事。这些读音不再跟生僻字开关（开着时也不重复出）。
+        val standardReadings = ArrayList<String>()
+        val standardSet = HashSet<String>()
+        standardChars.readLines().filter { it.isNotBlank() && !it.startsWith("#") }.forEach { line ->
+            val fields = line.split('\t')
+            check(fields.size == 2 && fields[0].codePointCount(0, fields[0].length) == 1) { "Bad row in ${standardChars.name}: $line" }
+            standardSet += fields[0]
+            fields[1].split(' ').forEach { code ->
+                if (code !in commonReadings[fields[0]].orEmpty()) standardReadings += fields[0] + "\t" + code
+            }
+        }
+        check(standardSet.size == 8105) { "${standardChars.name} must list the 8105 characters: ${standardSet.size}" }
+        check("单\tshan" in standardReadings && "呢\tne" !in standardReadings && standardReadings.size in 50..400) {
+            "Standard readings missing from 8105.dict.yaml changed: ${standardReadings.size}"
+        }
+        File(root, "cyime_standard_readings.txt").writeText(standardReadings.joinToString("\n", postfix = "\n"))
+        val standardReadingSet = standardReadings.toHashSet()
+        File(root, "cyime_rare_readings.txt").writeText((rareReadings + faintReadings).distinct()
+            .filter { it !in standardReadingSet }.joinToString("\n", postfix = "\n"))
         var largeBody = false
-        val rare = largeTable.readLines().filter { line ->
+        val largeSingles = largeTable.readLines().filter { line ->
             if (!largeBody) { largeBody = line.trimEnd() == "..."; return@filter false }
             val fields = line.split('\t')
             val text = fields[0]
-            !line.startsWith("#") && fields.size == 2 && text.codePointCount(0, text.length) == 1 &&
-                text.codePointAt(0) < 0x10000 && Character.isIdeographic(text.codePointAt(0)) && text !in common &&
-                text !in directRareTexts &&
-                fields[1] in commonCodes
+            !line.startsWith("#") && fields.size == 2 && text.codePointCount(0, text.length) == 1
         }
-        check(rare.any { it == "瀺\tchan" } && rare.size > 15000) { "Upstream 41448.dict.yaml changed" }
-        // Within a reading the large table goes by code point, Ext A (㙴) first; the URO ones (瀺) are the likelier.
+        val rare = largeSingles.filter { line ->
+            val text = line.substringBefore('\t')
+            text !in common && text !in directRareTexts
+        }
+        // The optional translator builds its own spelling index. 黁 nun and 𲰹 nia have no main-table syllable.
+        val validReading = Regex("[a-z]+")
+        check(rare.all { validReading.matches(it.substringAfter('\t')) }) { "Invalid character reading in 41448.dict.yaml" }
+        val expected = largeSingles.mapTo(HashSet()) { it.substringBefore('\t') }
+        check(expected.size >= 40423 && "瀺\tchan" in rare) { "Upstream 41448.dict.yaml changed" }
+        // Stable within each group. Append supplementary characters after both existing groups.
+        fun charGroup(row: String) = when {
+            row[0].isHighSurrogate() -> 2
+            row[0].code < 0x4E00 -> 1
+            else -> 0
+        }
         fun writeList(name: String, rows: List<String>) = File(root, name).writeText(
-            rows.sortedBy { if (it.codePointAt(0) < 0x4E00) 1 else 0 }.joinToString("\n", postfix = "\n"))
+            rows.sortedBy(::charGroup).joinToString("\n", postfix = "\n"))
         val (japaneseCharRows, notJapanese) = rare.partition { it.substringBefore('\t') in japaneseChars }
         val (koreanRows, notKorean) = notJapanese.partition { it.substringBefore('\t') in koreanSet }
         val (cantoneseRows, chineseRows) = notKorean.partition { it.substringBefore('\t') in cantoneseSet }
-        // 表里的字都要在大字表里找得到（𠮟 是扩展 B，字体多半没有，不收）。
+        // 包括扩展 B 的 𠮟，仍由日文汉字开关控制。
         val found = (japaneseCharRows + koreanRows + cantoneseRows).map { it.substringBefore('\t') }.toSet()
-        check(found == (japaneseChars + koreanSet + cantoneseSet).filter { it.codePointAt(0) < 0x10000 }.toSet() &&
+        check(found == (japaneseChars + koreanSet + cantoneseSet) &&
             japaneseCharRows.any { it == "沢\tze" }) { "Character lists no longer match 41448.dict.yaml" }
         writeList("cyime_rare.txt", chineseRows)
         // Words keep their order (by reading as in rime-ice) after the characters.
-        File(root, "cyime_japanese.txt").writeText((japaneseCharRows.sortedBy { if (it.codePointAt(0) < 0x4E00) 1 else 0 } +
+        File(root, "cyime_japanese.txt").writeText((japaneseCharRows.sortedBy(::charGroup) +
             japaneseRows.distinct()).joinToString("\n", postfix = "\n"))
         writeList("cyime_korean.txt", koreanRows)
         writeList("cyime_cantonese.txt", cantoneseRows)
+        expected.removeAll(common)
+        expected.removeAll(directRareTexts)
+        for (category in listOf("rare", "japanese", "korean", "cantonese")) {
+            File(root, "cyime_$category.txt").forEachLine { expected.remove(it.substringBefore('\t')) }
+        }
+        check(expected.isEmpty()) { "Missing characters from 41448.dict.yaml: ${expected.take(12)}" }
         largeTable.delete()
         val iceDict = File(root, "rime_ice.dict.yaml")
         val othersImport = "  - cn_dicts/others   # 一些杂项\n"
         check(iceDict.readText().split(othersImport).size == 2) { "Upstream rime_ice import list changed" }
         iceDict.writeText(iceDict.readText().replace(othersImport, othersImport + "  - cyime_terms\n  - cyime_di\n  - cyime_mixed\n"))
-        // 在最终导入表确定后补齐规范读音，只加入独立单字候选，不改变整句词频。
-        val standard = requiredPinyinRows(standardFile)
-        val supplemental = standard - defaultPinyinRows(root, standard)
-        File(root, "cyime_standard_readings.txt").writeText(supplemental.joinToString("\n", postfix = "\n"))
-        File(root, "cyime_rare_readings.txt").writeText(
-            rareReadings.filterNot { it in supplemental }.joinToString("\n", postfix = "\n"))
         // Minority readings for the joint decoder (t9/reading_table), same rule as tools/ime_lab/reading_table.py:
         // ln(count / count of the text's main reading) when below -1. The word model scores words, not readings,
         // so 的 (also di, as in 目的) took momodi from 默默地. The first imported table wins, as in Rime;
@@ -1371,48 +1518,3 @@ val prepareChineseDictionaries by tasks.registering {
     }
 }
 tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(prepareChineseDictionaries) }
-
-
-val checkStandardPinyinCoverage by tasks.registering {
-    dependsOn(prepareChineseDictionaries)
-    val generated = layout.buildDirectory.dir("generated/chinese-assets/rime_ice")
-    val builtin = file("src/main/assets/rime_chinese")
-    val standardFile = file("data/cyime_standard_chars.tsv")
-    val report = layout.buildDirectory.file("reports/standard-pinyin-coverage.txt")
-    inputs.dir(generated)
-    inputs.files(fileTree(builtin) { include("*.schema.yaml") })
-    inputs.file(standardFile)
-    outputs.file(report)
-    doLast {
-        val root = generated.get().asFile
-        val required = requiredPinyinRows(standardFile)
-        val missing = required - defaultPinyinRows(root, required)
-        val supplement = File(root, "cyime_standard_readings.txt").readLines().filter { it.isNotBlank() }
-        check(supplement.size == supplement.toSet().size && supplement.toSet() == missing) {
-            "Standard readings missing: " + (missing - supplement.toSet()) + ", unexpected: " + (supplement.toSet() - missing)
-        }
-        val optional = File(root, "cyime_rare_readings.txt").readLines().toSet()
-        check(missing.none { it in optional }) { "Standard readings also present in optional list" }
-        val lua = File(root, "lua/cyime_rare_chars.lua").readText()
-        check(lua.contains("{ always = true, mark = \"\", readings = \"/cyime_standard_readings.txt\" }") &&
-            lua.contains("if list.always or ctx:get_option(list.option) then load_chars(list)")) { "Standard reading list is not always enabled" }
-        val exactReadingSchemas = fullPinyinLayouts.keys + setOf("rime_ice", "t9_pinyin")
-        val schemas = exactReadingSchemas + listOf("double_pinyin_flypy", "pinyin_14jian", "double_pinyin_flypy_14jian", "cyime_zhuyin")
-        for (name in schemas) {
-            val schema = File(builtin, "$name.schema.yaml").takeIf { it.isFile } ?: File(root, "$name.schema.yaml")
-            val text = schema.readText()
-            if (name in exactReadingSchemas) {
-                check(text.lineSequence().count { it.trim() == "- lua_filter@*cyime_rare_chars*standard" } == 1) {
-                    "Expected exactly one exact-reading candidate filter: $name"
-                }
-            }
-            check(text.lineSequence().any { it.substringBefore('#').trim() == "- lua_translator@*cyime_rare_chars" } &&
-                Regex("(?m)^translator:[^\\n]*\\n(?:[ \\t]+[^\\n]*\\n|\\n)*?[ \\t]+dictionary:[ \\t]+rime_ice\\b").containsMatchIn(text)) {
-                "Missing standard reading route: $name"
-            }
-        }
-        report.get().asFile.apply { parentFile.mkdirs() }.writeText(
-            "规范字 8105，规范读音 " + required.size + "，独立补充 " + supplement.size + "，方案 " + schemas.size + "\n")
-    }
-}
-tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(checkStandardPinyinCoverage) }

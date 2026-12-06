@@ -1,6 +1,10 @@
 package com.kingzcheung.xime.ui.settings
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
+import com.kingzcheung.xime.settings.PinGroups
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -152,15 +156,24 @@ internal fun DictionaryEmptyLine(text: String) {
     }
 }
 
+/** 导入短语那里的说明：文件每行几列、认哪些别的格式。 */
+private const val PHRASE_FILE_FORMAT = "每行：短语 Tab 编码 Tab 排序 Tab 固定在第几位，后两列可不填" +
+    "（只填固定位置时排序留空）。也认 Gboard 导出的个人词库、搜狗和 QQ 拼音的短语（编码,位置=短语）"
+
 @Composable
 private fun CustomPhraseTabContent(
     viewModel: CustomPhraseViewModel,
     uiState: CustomPhraseUiState,
 ) {
     val listState = rememberLazyListState()
-    // 从文件导入短语（#298）：Gboard 导出的个人词库，或每行「短语 Tab 编码」的文本。
+    // 固定的词的筛选（全部 / 当前方案 / 某一组），只在这一页记着。
+    val pinFilterState = remember { mutableStateOf(PinGroups.FILTER_ALL) }
+    // 从文件导入短语（#298）：每行「短语 Tab 编码 Tab 排序 Tab 固定在第几位」的文本，Gboard 个人词库，搜狗/QQ 短语。
     val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) { uri -> uri?.let(viewModel::importPhrases) }
+    // 导出我的短语：和导入同一种格式，再导入原样还原（排序、固定位置都在）。
+    val exportLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.CreateDocument("text/plain")) { uri -> uri?.let(viewModel::exportPhrases) }
     LazyColumn(state = listState, modifier = Modifier.settingsGutterScroll(listState).fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp)) {
         item {
@@ -169,9 +182,14 @@ private fun CustomPhraseTabContent(
         }
         item(key = "phrase_import") {
             Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
-                TextButton(onClick = { importLauncher.launch(arrayOf("text/*")) },
-                    modifier = Modifier.testTag("phrase-import")) { Text("从文件导入短语") }
-                Text(uiState.importMessage ?: "Gboard 导出的个人词库，或每行「短语 Tab 编码」的文本",
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { importLauncher.launch(arrayOf("text/*")) },
+                        modifier = Modifier.testTag("phrase-import")) { Text("从文件导入短语") }
+                    if (uiState.entries.isNotEmpty())
+                        TextButton(onClick = { exportLauncher.launch("我的短语.txt") },
+                            modifier = Modifier.testTag("phrase-export")) { Text("导出短语") }
+                }
+                Text(uiState.importMessage ?: PHRASE_FILE_FORMAT,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
@@ -197,17 +215,35 @@ private fun CustomPhraseTabContent(
             }
         }
         // 固定的词：长按候选「固定」「固定在第 N 位」的，和短语填了第几位的。同一份 cyime_pins.txt，在这里能取消。
-        val pins = uiState.pins.filter { pin ->
-            uiState.searchQuery.isEmpty() || pin.word.contains(uiState.searchQuery) ||
-                pin.code.contains(uiState.searchQuery, ignoreCase = true)
-        }
-        if (!uiState.isLoading && pins.isNotEmpty()) {
+        // 1.16：按输入方式分组，顶上一排筛选；只改显示，固定照旧按编码生效。
+        val pinGroups = PinGroups.groups(uiState.pinRows)
+        val pinFilter = pinFilterState.value.takeIf { it == PinGroups.FILTER_ALL || it == PinGroups.FILTER_CURRENT || it in pinGroups }
+            ?: PinGroups.FILTER_ALL
+        val pins = PinGroups.filter(uiState.pinRows, pinFilter, uiState.currentPinGroup, uiState.searchQuery)
+        if (!uiState.isLoading && uiState.pinRows.isNotEmpty()) {
             item(key = "pins_title") { SettingsGroupTitle("固定的词", Modifier.padding(top = 12.dp)) }
-            itemsIndexed(pins, key = { _, pin -> "pin_${pin.code}_${pin.word}" }) { row, pin ->
-                SettingsGroupRow(row, pins.size) {
-                    SettingsListRow(com.kingzcheung.xime.settings.PhraseLineBreaks.shown(pin.word),
-                        "编码 ${pin.code} · " + if (pin.place == 0) "排第一" else "第 ${pin.place} 位") {
-                        TextButton(onClick = { viewModel.unpin(pin) }) { Text("取消固定") }
+            item(key = "pins_filter") {
+                val chips = listOf(PinGroups.FILTER_ALL to "全部", PinGroups.FILTER_CURRENT to "当前方案") + pinGroups.map { it to it }
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    chips.forEach { (value, label) ->
+                        FilterChip(selected = pinFilter == value, onClick = { pinFilterState.value = value },
+                            label = { Text(label) }, modifier = Modifier.testTag("pin-filter-$label"))
+                    }
+                }
+            }
+            if (pins.isEmpty()) item(key = "pins_none") { DictionaryEmptyLine("这一组没有固定的词") }
+            itemsIndexed(pins, key = { _, row -> "pin_${row.group}_${row.word}_${row.codes.joinToString(",")}" }) { index, row ->
+                val showGroup = pinFilter == PinGroups.FILTER_ALL && (index == 0 || pins[index - 1].group != row.group)
+                Column {
+                    if (showGroup) Text(row.group, style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp, start = 4.dp))
+                    // 全部：每组一张卡片；只看一组时整张一张。
+                    val group = if (pinFilter == PinGroups.FILTER_ALL) pins.filter { it.group == row.group } else pins
+                    SettingsGroupRow(group.indexOf(row), group.size) {
+                        SettingsListRow(com.kingzcheung.xime.settings.PhraseLineBreaks.shown(row.word), PinGroups.detail(row)) {
+                            TextButton(onClick = { viewModel.unpin(row) }) { Text("取消固定") }
+                        }
                     }
                 }
             }

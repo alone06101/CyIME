@@ -27,14 +27,13 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.twotone.FiberManualRecord
 import androidx.compose.material.icons.twotone.Lock
 import androidx.compose.material.icons.twotone.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -44,8 +43,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import com.kingzcheung.xime.ui.i18n.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -117,40 +114,7 @@ fun SmartPredictionSettingsContent(
             contentPadding = keyboardPreviewContentPadding(top = 8.dp, bottom = 8.dp)
         ) {
             item {
-                SettingsSection(title = "功能开关", content = {
-                    Row(
-                        modifier = Modifier.settingsSearchAnchor("启用智能联想")
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "启用智能联想",
-                                style = MaterialTheme.typography.bodyLarge,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                text = "上屏后接着给出下一个词；英文直接输入时补全单词",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            PerformanceCostNote(com.kingzcheung.xime.settings.PerformanceCosts.Item.PREDICTION)
-                        }
-                        if (uiState.isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(24.dp),
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Switch(
-                                checked = uiState.isEnabled,
-                                onCheckedChange = { viewModel.setEnabled(it) },
-                                colors = SwitchDefaults.colors()
-                            )
-                        }
-                    }
-                })
+                PredictionSwitches(uiState.isEnabled, uiState.isLoading, viewModel::setEnabled)
             }
 
             if (uiState.isEnabled) {
@@ -259,18 +223,12 @@ fun SmartPredictionSettingsContent(
                         thickness = 0.5.dp,
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
-                    // 自造词角标（用户 11-19 要开关，默认显示，同以前）：关掉只是候选上不画角标，照常学习。角标 11-25 从小铅笔改成实心小圆点（cc17f3c0f），这里的图标和说明跟着改。
-                    var showLearnedMark by remember { mutableStateOf(SettingsPreferences.showLearnedMark(context)) }
-                    SettingsToggleItem(
-                        icon = Icons.TwoTone.FiberManualRecord,
-                        title = "显示自造词角标",
-                        subtitle = "学到的词在候选右上角显示小圆点",
-                        checked = showLearnedMark,
-                        onCheckedChange = {
-                            showLearnedMark = it
-                            SettingsPreferences.setShowLearnedMark(context, it)
-                        },
-                    )
+                    // 学习标记（用户 11-19 要开关；11-25 小铅笔换成小圆点；11-27 他要笔／点／关自己选，默认点）：关掉只是不画，照常学习。
+                    var learnedMarkStyle by remember { mutableStateOf(SettingsPreferences.learnedMarkStyle(context)) }
+                    LearnedMarkChoice(learnedMarkStyle) {
+                        learnedMarkStyle = it
+                        SettingsPreferences.setLearnedMarkStyle(context, it)
+                    }
                 })
             }
 
@@ -286,6 +244,25 @@ fun SmartPredictionSettingsContent(
                 )
             }
         }
+    }
+}
+
+@Composable
+internal fun PredictionSwitches(chineseEnabled: Boolean, loading: Boolean, onChineseChange: (Boolean) -> Unit) {
+    SettingsSection(title = "功能开关") {
+        SettingsToggleItem(
+            icon = Icons.TwoTone.AutoAwesome,
+            title = "中文上屏联想",
+            subtitle = "上屏后提示常接的中文词语",
+            checked = chineseEnabled,
+            onCheckedChange = onChineseChange,
+            costItem = com.kingzcheung.xime.settings.PerformanceCosts.Item.PREDICTION,
+            // 模型加载中不能再拨：加载在后台线程里取消不掉，这时关掉，加载跑完模型又装回去，开关显示关、联想实际还开着。
+            enabled = !loading,
+        )
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+        HorizontalDivider()
+        EnglishSuggestionToggles()
     }
 }
 

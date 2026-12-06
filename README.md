@@ -4,31 +4,6 @@
   <a href="README.en.md">English</a> · <a href="README.zh-TW.md">繁體中文</a>
 </p>
 
-> **本仓库是 [Cyletix/CyIME](https://github.com/Cyletix/CyIME) 的 fork**，跟随上游同步，并做了如下改动：
->
-> 1. **允许把导入的英语方案设为默认英语**：上游默认锁定内置英语，导入的英语方案（如「万象英语」）无法设为默认。本 fork 解除该限制，语言键可切到导入的英语方案。
-> 2. **同步翻译栏提示的测试断言**：上游某次提交把提示改成「中英互译」却漏改单测，导致上游自带 CI 持续失败；本 fork 已同步修复。
-> 3. **独立签名与 Release**：本 fork 用自己的正式签名密钥构建并发布 Release（见右侧 Releases），方便直接下载。签名与上游官方不同，已装官方版需先卸载再装本 fork；本 fork 各版本之间可正常覆盖升级。
-> 4. **备份可选包含插件配置**：备份时可勾选把 AI、翻译等插件填的密钥和配置一起导出（默认关；含敏感信息，备份文件需妥善保管）。**在线语音的 API 密钥跟着这个开关一起备份**（明文存 prefs，恢复时原样写回）；**「我的声纹」和字幕里认过的人声纹（`speaker/self.f32`、`speaker/known/`）随个人数据备份**，重装后不用再录一遍。WebDAV 密码仍不带（Keystore 密文换钥解不开），恢复后重填一次。
-> 5. **更新内容红点定位**：更新后「关于」页的「更新内容」入口显示红点，点进去看过后才消失。
-> 6. **WebDAV 云端备份**：可把备份包上传到自己的 WebDAV 服务器（Basic Auth，密码硬件加密存），支持每天/每周自动备份。地址必须是 **https**（否则明文传密码）；自动备份只在**非计费网络（Wi-Fi）**跑，失败按指数退避重试；文件名带时分（`CyIME-2026-11-25-1530.zip`），同一天多次备份不互相覆盖；云端文件名过白名单校验。
-> 7. **万象拼音运行时更新**：「语言与方案」可检查万象拼音最新版（GitHub API 动态获取，不随 APK 重构建）；语法模型已被自研词组模型取代，无需更新。检查结果缓存 10 分钟（GitHub 未认证 API 限 60 次/小时），更新中途可取消，安装失败会自动还原被覆盖的旧方案文件。
-> 8. **词库批量导入**：一次可选多个词库文件（搜狗 scel、txt、Rime 词典等）批量导入，带进度提示。
-> 9. **词库超限自动分割**：导入超过 200 万词的文本词库时，自动切成多个词库继续导入（分片的词库 id 带片号，不会和旧版整包导入的库撞车，中途失败会清理本次已装分片）；剪贴板导入上限 512MB，备份包按堆大小动态封顶（最高 512MB）。
-> 10. **CI 与发版（本 fork 的操作手册）**：
->     - **单测**：`Full Test Suite`（`test.yml`）只有一个 `workflow_dispatch`，**push 到 `main` 不会自动跑**。Actions 里没多出新 run 不等于通过，不能拿“没生成 run”当绿灯；要验证就去 Actions 页点 `Run workflow`，或命令行 `gh workflow run test.yml --repo alone06101/CyIME`。
->     - **出包**：`build-apk.yml` 也是手动触发。**填 `v<上游版本>-fork.N` 才会创建 Release** 并挂上 5 个正式签名 APK（4 个 ABI + universal 通用包）；**留空只上传 artifact**，适合只验证能不能编译、不想发版的时候。
->     - **自动跑的只有 `build.yml`**（Build and Test APK，push 触发）：内容是单测 + debug APK + 插件 XIPK。单测绿时它就是绿的；之前那一串红是 `ClipboardGroupRenderTest`（实例单例残留、`text:` 成员被异步清理）、`T9GlideInputTest`（5s 超时太短）、`ToolInfoPanelRenderTest`（堆不够 OOM）三个渲染用例修之前的旧记录，不是本 fork 的回归信号。
->     - 2026-12-06 起 `MenuSwipeBackTest > deliberateLeftSwipeReturnsFromSettingsButVerticalPagingStaysOnThePage` 在本 fork 的 CI 上稳定失败（第二次 edgeSwipe 穿透到 Activity 直接 finish），同一份代码 12-05 通过、12-06 连红两次，与代码改动无关，已先加 `@Ignore` 并留说明，待本地复现后修。
->     - `build-apk.yml` 的 release 构建带 `-x :app:prepareOfflineTranslateLibraries`，跳过上游已 404 的离线翻译库任务，所以它能编过而上游原始命令不一定；代价是**正式包里不含离线翻译库**。
->     - **失败怎么定位**：`Run Unit Tests` 会把 gradle 输出 `tee` 到 `/tmp/unit-tests.log`，失败时再用 `::error::` 把 `e: file` / `error:` / `FAILED` 行写成 check-run annotation。查错用 `/commits/<sha>/check-runs` 拿 id，再读 `/check-runs/<id>/annotations`，不需要去拉 Azure blob 上的完整日志（部分网络环境拉到就 TLS 断开，例如本机 chroot 里 `productionresultssa*.blob.core.windows.net` 直接 EOF）。
->     - **单测内存**：`app/build.gradle.kts` 里固定 `maxHeapSize = 2g`、`maxParallelForks = 1`。曾经开过 3g，在 7GB 的 runner 上容易被宿主 OOM-kill，症状是 `test-results` 目录为空、反而看不到真正的编译错。
->     - **同步上游**：`sync-upstream.yml` 每天 UTC 02:30 检查 `Cyletix/CyIME`，上游无新提交就直接跳过（不建分支、不开 PR）；GitHub 的定时任务实际会比 cron 晚几个小时排队，属正常。
->
-> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.15.110-fork.1`（同步上游 1.15.110 / versionCode 20261554 + 整句模型 v10d；含上游 32 个修复：中英混输合并键、长按西文变音与数字分数、翻译/AI 默认值不再覆盖用户填写、联想常用数字、粘贴/全选/剪切补齐）。
->
-> **上游 1.15.109 起的行为变更**：`nu`、`lu` 不再出「女」「绿」，按拼音规则改用 `nv`、`lv`（nv 女 / lv 绿 / nvsheng 女生）。以前拿 nu、lu 打这两个字的习惯要改。
-
 **CyIME** 是 Cyletix 开发的 Android 输入法，基于 [Rime](https://rime.im/) 引擎，fork自Xime。中文拼音九键双拼五笔笔画仓颉注音英日西俄法德意越，离线语音手写拍照OCR识别，另有给听障人士用的实时字幕。
 
 ## 目标
@@ -36,7 +11,7 @@
 我想做出世界上最好用的开源输入法：最好的词库、最好的算法、最好的性能优化、最全面的多模态辅助输入、最好看的主题、音效、震动，最合理的排布，最全面的输入法，以及离线语音手写拍照识别。
 
 - **全功能离线服务**：词库、手写、语音识别、拍照识字、实时字幕都在手机上运行，完整版装上就能离线用。
-- **个人算法模型**：九键用 CyIME 自己训练的词组模型，长句一口气打完，逐键选词。
+- **个人算法模型**：九键、14 键、26 键、双拼都用 CyIME 自己训练的整句模型，长句一口气打完，逐键选词。
 - **多语言布局方案**：全拼 26 键、九键、14 键；六种内置双拼，还能自建方案；五笔、笔画、仓颉、注音；英语、日语、韩语、西班牙语、俄语、法语、德语、意大利语、越南语、马来语。
 - **手写**：中文、英文、日语连写，LaTeX公式识别，支持 S Pen。
 - **自定义外观**：固定、悬浮、分体三种放法，悬浮键盘能拖动、缩放、旋转；多套配色、玻璃效果、自己的图片做背景。
@@ -46,12 +21,11 @@
 
 要求 Android 9.0（API 28）及以上，安装包只有 ARM64。如有32位要求可以另提，不会为每个版本都打包32位安装包。
 
-1. 下载本 fork 的正式签名包：[本仓库 Releases](https://github.com/alone06101/CyIME/releases)。共 5 个包（arm64-v8a、armeabi-v7a、universal 通用包、x86、x86_64）。签名与上游官方不同：已装官方版要先卸载再装；本 fork 各版本之间可正常覆盖升级。
-   - **轻量版** `CyIME-fork-<版本>-arm64-v8a.apk`：文件名带 `fork` 的才是本仓库构建的包，别和上游官方的同名包搞混；不带语音、手写、联想等模型，需要时在「扩展 › 模型」下载。本 fork 发布的就是这一种。
-   - 正式包构建时跳过离线翻译库（上游对应的下载任务已 404），需要翻译请在应用内下载或联网使用。
-2. 想要**完整版**（内置 SenseVoice 语音、手写、声纹、联想模型和九键词组模型，装上就能离线用），去上游 [Cyletix/CyIME Releases](https://github.com/Cyletix/CyIME/releases) 或[魔搭社区](https://www.modelscope.cn/models/Cyletix/cyime-model/files)（国内，`app/<版本>/` 文件夹）下载 `CyIME-<版本>-full-arm64-v8a.apk`；两个发行包源码相同，区别只是带不带离线模型。边说边出字的 Paraformer 不内置，需要时在应用里下载。
-3. 安装后在系统设置里启用 **CyIME**，并把它设为当前输入法。
-4. 以后在「设置 › 关于 › 检查更新」更新，会下载和现在同一种（轻量／完整）的安装包交给系统安装，国内先从魔搭下载。
+1. 在 此GitHub页面的[Releases](https://github.com/Cyletix/CyIME/releases) 或[魔搭社区](https://www.modelscope.cn/models/Cyletix/cyime-model/files)（国内，`app/<版本>/` 文件夹）下载安装包，两个包源码相同，区别只是带不带离线模型：
+   - **轻量版** `CyIME-<版本>-arm64-v8a.apk`：不带语音、手写、联想等模型，需要时在「扩展 › 模型」下载。
+   - **完整版** `CyIME-<版本>-full-arm64-v8a.apk`：内置 SenseVoice 语音、手写、声纹、联想模型和整句模型，装上就能离线用。边说边出字的 Paraformer 不内置，需要时在应用里下载。
+2. 安装后在系统设置里启用 **CyIME**，并把它设为当前输入法。
+3. 以后在「设置 › 关于 › 检查更新」更新，会下载和现在同一种（轻量／完整）的安装包交给系统安装，国内先从魔搭下载。
 
 **怎么认官方安装包**：作者只在本页 [Releases](https://github.com/Cyletix/CyIME/releases) 和[魔搭社区 Cyletix/cyime-model](https://www.modelscope.cn/models/Cyletix/cyime-model/files) 发布，包名 `com.cyletix.cyime`，签名证书 SHA-256：
 
@@ -66,11 +40,11 @@ GitHub 上有很多 fork 在发自己改过的安装包，有的也叫 CyIME、�
 
 **安装失败时，先看系统安装器弹窗的原文。**
 
-- **「安装包缺乏开发者证书」或「未包含任何证书」**　华为、三星、vivo 上都有人遇到过。安装包本身签名没问题，原因还在查。用户试过管用的办法有两个：删掉已下载的安装包，重新下载再装，可能要多试一两次；或者用 MT 管理器打开安装包安装。[本 fork 的发布文件](https://github.com/alone06101/CyIME/releases/latest)
+- **「安装包缺乏开发者证书」或「未包含任何证书」**　华为、三星、vivo 上都有人遇到过。安装包本身签名没问题，原因还在查。用户试过管用的办法有两个：删掉已下载的安装包，重新下载再装，可能要多试一两次；或者用 MT 管理器打开安装包安装。[官方发布文件](https://github.com/Cyletix/CyIME/releases/latest)
 - **「不允许此来源安装应用」**　在手机设置里搜索「安装未知应用」，只给实际打开官方 APK 的浏览器或文件管理器开启安装权限。[vivo 安装说明](https://kefu.vivo.com.cn/robot/imgmsgData/e61815a2c963482ebbaf71a4adebb160/index_1.html)
 - **「与已安装应用签名不一致」**　保留旧版和词库，先核对旧版的下载渠道。覆盖更新要求签名兼容，卸载会清除应用数据。[Android 应用签名说明](https://developer.android.com/studio/publish/app-signing)
 
-如果本 fork 的包仍被拦截，请附上**系统安装失败弹窗**、机型和系统版本、APK 文件名和下载来源，并注明是首次安装还是覆盖更新。[反馈安装问题](https://github.com/alone06101/CyIME/issues)
+如果官方包仍被拦截，请附上**系统安装失败弹窗**、机型和系统版本、APK 文件名和下载来源，并注明是首次安装还是覆盖更新。[反馈安装问题](https://github.com/Cyletix/CyIME/issues)
 
 > 带谷歌服务的手机（三星、海外版机型等）从 2027 年起安装未在谷歌登记的应用要先开一次「高级安装」，国行手机和 adb 安装不受影响，见 [谷歌开发者验证与安装](docs/android-developer-verification.md)。
 
@@ -84,7 +58,7 @@ GitHub 上有很多 fork 在发自己改过的安装包，有的也叫 CyIME、�
 
 **中文**
 
-- 全拼 26 键、九键、14 键，词库用雾凇拼音；九键可下载词组模型和语法增强模型，长句逐键选词。
+- 全拼 26 键、九键、14 键，词库用雾凇拼音；可下载整句模型（九键、14 键、26 键、双拼都用），长句逐键选词。
 - 双拼：内置小鹤、首道、自然码、智能ABC、拼音加加、微软双拼，可以复制修改或新建自己的方案；每个双拼方案都有 14 键版本，小鹤、首道和自建方案另有九键版本（默认关）。
 - 笔画、仓颉五代、仓颉速成、注音大千键盘随包，五笔 86、五笔 98 在「扩展 › 方案」下载（约 2 MB），都在「语言与方案」里启用。
 - 繁体输出（按台湾用字，默认关）、模糊音（默认关）、生僻字（默认关）、中英混输（默认关）、中文滑行输入（默认关）。
@@ -123,7 +97,8 @@ GitHub 上有很多 fork 在发自己改过的安装包，有的也叫 CyIME、�
 
 - 剪贴板历史、固定、搜索、自定义分组，导出 TXT／Markdown／JSON；短信验证码在候选栏提示。
 - 和 Windows 版 CyIME（还没公开）扫码配对后，两边剪贴板互相同步。
-- 本地备份与恢复。
+- Android 换机用手机 ZIP。和其他平台交换数据时，在「备份与恢复」选择[跨端 JSON](docs/portable-backup.schema.json)，可以分别合并输入偏好、外观和个人数据。导出词库、短语、联想和选词记录前需开启「包含词库和学习记录」。
+- 跨端 JSON 也可通过 WebDAV 手动上传和合并。文件未加密，不含账号、剪贴板和本机布局。导入新增的拼音词库后，到词库管理应用更改。
 
 **扩展与设置**
 
@@ -223,8 +198,8 @@ CyIME 用到了下面这些项目、数据和模型，感谢作者们的工作�
 
 | 语料 | 作者 | 用途 | 许可证 |
 | --- | --- | --- | --- |
-| [LCCC](https://github.com/thu-coai/CDial-GPT) | 清华大学 CoAI 小组 | 九键词组模型、联想底表、26 键词频 | MIT |
-| [OpenSubtitles](https://opus.nlpl.eu/OpenSubtitles/corpus/version/OpenSubtitles) | opensubtitles.org；OPUS | 九键词组模型、联想底表的口语部分 | 未标明 |
+| [LCCC](https://github.com/thu-coai/CDial-GPT) | 清华大学 CoAI 小组 | 整句模型、联想底表、26 键词频 | MIT |
+| [OpenSubtitles](https://opus.nlpl.eu/OpenSubtitles/corpus/version/OpenSubtitles) | opensubtitles.org；OPUS | 整句模型、联想底表的口语部分 | 未标明 |
 | [Natural Language Corpus Data](https://github.com/norvig/pytudes) | Peter Norvig | 英文滑行的词频和词对 | MIT |
 | [Cornell Movie-Dialogs Corpus](https://www.cs.cornell.edu/~cristian/Cornell_Movie-Dialogs_Corpus.html) | Cristian Danescu-Niculescu-Mizil、Lillian Lee | 英文滑行的口语词对 | 研究用公开数据 |
 | [MathWriting](https://github.com/google-research/google-research/tree/master/mathwriting) | Google | 公式手写模型 | CC BY-NC-SA 4.0 |
@@ -261,7 +236,7 @@ CyIME 用到了下面这些项目、数据和模型，感谢作者们的工作�
 | --- | --- | --- | --- |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | Microsoft | 手写、联想、识字等模型推理 | MIT |
 | [slimt](https://github.com/jerinphilip/slimt) | Jerin Philip；David Ventura | 离线翻译引擎 | GPL-2.0 |
-| [Firefox 翻译模型](https://github.com/mozilla/translations) | Mozilla | 中英离线翻译（可下载） | MPL-2.0 |
+| [Firefox 翻译模型](https://github.com/mozilla/translations) | Mozilla | 中英、英日离线翻译，中日互译在本机经英语中转（可下载） | MPL-2.0 |
 | [UER-py](https://github.com/dbiir/UER-py) 中文 RoBERTa | UER 团队 | 九键整句打分（已停用，词表仍在包里） | Apache-2.0 |
 
 ### Android 库
@@ -307,14 +282,14 @@ CyIME 输入法是我空闲时间制作的一款输入法, 遵循GPL协议, 所�
 
 如果它帮到了你, 愿意的话可以请我喝杯咖啡, 用来支付agent开销 模型训练和个人测试的时间开销, 感谢支持, 不打赏也完全没关系, 欢迎反馈问题, 同样是很大的支持
 
-我的[爱发电](https://afdian.com/a/cyletix)账号已通过认证。你可以在爱发电支持我，也可以用支付宝或微信扫描对应的个人收款码。
+我的[爱发电](https://afdian.com/a/cyletix)账号已通过认证。你可以在爱发电支持我，也可以用支付宝扫个人收款码，或用微信扫赞赏码。
 
 支付宝
 
 <img src="docs/images/alipay.jpg" alt="作者的支付宝个人收款码" width="240">
 
-微信支付
+微信赞赏
 
-<img src="docs/images/wechat-pay.png" alt="微信支付" width="240">
+<img src="docs/images/wechat-zanshang.png" alt="作者的微信赞赏码" width="240">
 
 海外也可以通过 [Ko-fi](https://ko-fi.com/cyletix) 支持我。

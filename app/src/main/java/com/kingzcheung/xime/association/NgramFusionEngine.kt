@@ -36,7 +36,12 @@ class NgramFusionEngine(private val context: Context, private val userNgramCache
     private var baseModel: BaseAssociationModel? = null
     /** 整词后面常接什么（从内置词库生成）；安装包里没有这个文件时为 null，联想照旧只用联想表。 */
     private var wordTable: WordContinuationTable? = null
-    
+    // A word boundary and the middle of a word have different next-token
+    // distributions. This table counts only adjacent, complete corpus tokens.
+    private var nextWordTable: WordContinuationTable? = null
+    internal var learningLexicon = LearningLexicon()
+        private set
+
     suspend fun initialize(): Boolean {
         if (isInitialized) return true
         
@@ -68,15 +73,32 @@ class NgramFusionEngine(private val context: Context, private val userNgramCache
                 null
             }
         }
+        nextWordTable = withContext(Dispatchers.IO) {
+            try {
+                openTextAsset(WordContinuationTable.NEXT_WORD_ASSET).use(WordContinuationTable::read)
+            } catch (error: Exception) {
+                Log.e(TAG, "Whole-word transitions failed to load", error)
+                null
+            }
+        }
+        learningLexicon = withContext(Dispatchers.IO) {
+            LearningLexicon.load(context, wordTable, baseModel?.let { it::hasTwoCharacterContext })
+        }
         isInitialized = result || baseModel != null
         return isInitialized
     }
-    
+
     private fun openTextAsset(name: String): java.io.Reader = openTextAsset(context, name)
 
-    fun recordUserInput(text: String, preceding: String = "", previousCommit: String = "") {
-        userNgramCache.recordInput(text, preceding, previousCommit)
+    private val typedWordLookup = ::knownWord
+    private val lexicalPair = { word: String -> learningLexicon.inDictionary(word) }
+
+    fun recordUserInput(text: String, preceding: String = "", previousCommit: String = "", wordContext: String = "") {
+        userNgramCache.recordInput(text, preceding, previousCommit,
+            TypedPhraseTable.withinCommit(text, typedWordLookup, lexicalPair), wordContext)
     }
+
+    private fun knownWord(word: String): Boolean = learningLexicon.knows(word)
     
     /** [afterWholeWord]: see [BaseAssociationModel.predict]; only the corpus table depends on it. */
     fun fuseCandidates(
@@ -94,15 +116,30 @@ class NgramFusionEngine(private val context: Context, private val userNgramCache
         }
         // The corpus table knows the last one or two characters only. When the context ends with a longer
         // dictionary word (厄尔尼诺), what follows that whole word (现象) joins on the same scale.
-        mergeWordContinuations(allCandidates, baseModel?.contextLength(context) ?: 0, wordTable?.lookup(context), BASE_WEIGHT)
+        val baseLength = baseModel?.contextLength(context) ?: 0
+        val whole = wordTable?.lookup(context)
+        mergeWordContinuations(allCandidates, baseLength, whole, BASE_WEIGHT)
+        val matched = maxOf(baseLength, whole?.contextLength ?: 0)
+        val phrases = userNgramCache.phraseCandidates(context)
+        val phraseConfidence = minOf(1f, phrases.observations / USER_CONFIDENCE_EVENTS)
+        if (afterWholeWord) {
+            // The same chat can occur in both tables. Use the stronger estimate,
+            // never sum it twice. Preserve the existing personalized distribution.
+            val next = nextWordTable?.lookup(context)
+            if (next != null && next.contextLength >= matched) {
+                for (candidate in next.candidates) {
+                    val score = BASE_WEIGHT * candidate.score * (1f - phraseConfidence)
+                    if (score > (allCandidates[candidate.text] ?: 0f)) allCandidates[candidate.text] = score
+                }
+            }
+        }
+        learningLexicon.domain?.merge(allCandidates, context, matched)
         // Imported personal corpora carry their own counts (0.4·share); typed observations are
         // shares over few events, so they earn weight gradually (n/USER_CONFIDENCE_EVENTS).
         userNgramCache.profileCandidates(context).forEach { candidate ->
             allCandidates[candidate.text] = (allCandidates[candidate.text] ?: 0f) + USER_WEIGHT * candidate.score / 0.4f
         }
         // 打字学到的词组接续（上文最后一个词后面接过的整词）：和学到的字同一个份额、同样按次数慢慢加权。
-        val phrases = userNgramCache.phraseCandidates(context)
-        val phraseConfidence = minOf(1f, phrases.observations / USER_CONFIDENCE_EVENTS)
         // 打完「明天」接「开会」，字的接续里也记了一次「天→开」：同一次打字，整词已经算了，这一份不再给单个「开」，
         // 否则单字「开」总排在「开会」前面。字自己多出来的（单独打过「开」）照常算。
         val explainedByWords = HashMap<String, Float>()
@@ -113,9 +150,28 @@ class NgramFusionEngine(private val context: Context, private val userNgramCache
             explainedByWords[first] = (explainedByWords[first] ?: 0f) + score
         }
         val userCandidates = userNgramCache.getUserCandidates(context, 10)
-        val confidence = minOf(1f, userNgramCache.observationCount(context) / USER_CONFIDENCE_EVENTS)
+        val observations = userNgramCache.observationCount(context)
+        val confidence = minOf(1f, observations / USER_CONFIDENCE_EVENTS)
+        // 短上下文仅用于扣掉已经学成整词的单字次数，不给整词再加一次分。
+        for ((first, count) in phrases.shorterInitialCounts) {
+            val covered = USER_WEIGHT * (count.toFloat() / maxOf(observations.toFloat(), USER_CONFIDENCE_EVENTS))
+            explainedByWords[first] = maxOf(covered, explainedByWords[first] ?: 0f)
+        }
+        val previous = context.takeLast(2).takeIf { userCandidates.isNotEmpty() && knownWord(it) }
         userCandidates.forEach { (word, userScore) ->
-            val score = USER_WEIGHT * confidence * userScore - (explainedByWords[word] ?: 0f)
+            var score = USER_WEIGHT * confidence * userScore - (explainedByWords[word] ?: 0f)
+            // 旧版整句只学到字。不能拿猜出来的词覆盖已经真实选过的词对，也不能给同一份观察算两次分。
+            if (score > 0f && previous != null && word !in explainedByWords) {
+                userNgramCache.likelySecond(previous, word)?.let { (second, share) ->
+                    val pair = word + second
+                    if (knownWord(pair)) {
+                        // 两步计数可能来自不同句子。保留至少四分之三给首字，推断最多抵半次真实选词。
+                        val inferred = minOf(score * share * .25f, USER_WEIGHT / USER_CONFIDENCE_EVENTS * .5f)
+                        allCandidates[pair] = (allCandidates[pair] ?: 0f) + inferred
+                        score -= inferred
+                    }
+                }
+            }
             if (score > 0f) allCandidates[word] = (allCandidates[word] ?: 0f) + score
         }
 
@@ -137,7 +193,4 @@ class NgramFusionEngine(private val context: Context, private val userNgramCache
     suspend fun importLearningData(data: PersonalLearningData, merge: Boolean = false) = userNgramCache.importData(data, merge)
     
     fun isInitialized(): Boolean = isInitialized
-
-    /** 已经读进来的整词接续表（导入文字切词也用它，不再读一遍）。 */
-    internal fun wordTable(): WordContinuationTable? = wordTable
 }

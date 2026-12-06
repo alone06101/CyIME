@@ -1,6 +1,7 @@
 package com.kingzcheung.xime.ui.keyboard
 
 import com.kingzcheung.xime.service.originalRemainingStart
+import com.kingzcheung.xime.service.retypedOriginal
 import com.kingzcheung.xime.service.isSingleCharacter
 import androidx.compose.ui.zIndex
 
@@ -11,7 +12,7 @@ import androidx.compose.ui.platform.testTag
 
 import android.content.res.Configuration
 import com.kingzcheung.xime.clipboard.ClipboardDraftSaveResult
-import com.kingzcheung.xime.clipboard.submitClipboardDraft
+import com.kingzcheung.xime.clipboard.ClipboardFormSubmission
 import com.kingzcheung.xime.service.QuickSendFormEditTextHolder
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.foundation.background
@@ -67,11 +68,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -93,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kingzcheung.xime.handwriting.HandwritingCandidate
+import com.kingzcheung.xime.handwriting.renderStrokes
 import com.kingzcheung.xime.keyboard.textMainType
 import com.kingzcheung.xime.keyboard.underlyingPage
 import com.kingzcheung.xime.keyboard.KeyboardPage
@@ -113,6 +115,7 @@ import com.kingzcheung.xime.service.shownPreedit
 import com.kingzcheung.xime.service.focusedT9AssociationIndex
 import com.kingzcheung.xime.service.usesT9CandidateNavigation
 import com.kingzcheung.xime.service.showsTypedEnglishWord
+import com.kingzcheung.xime.service.isDeletionRecovery
 import com.kingzcheung.xime.service.ExpandedCandidatePager
 import com.kingzcheung.xime.settings.KeysConfigHelper
 import com.kingzcheung.xime.settings.SettingsPreferences
@@ -153,8 +156,8 @@ internal fun usesSentenceDragEdit(profile: com.kingzcheung.xime.settings.InputPr
                 com.kingzcheung.xime.settings.KeysConfigHelper.isSingleLetterSection(profile.layout.id)))
 
 /**
- * 九键全拼首选上的拖选（11-20）：九键的引擎处理器全进程只有一个，开不了隔离会话列词，所以不开改局部的面板，
- * 而是走长按拆词已有的九键重选：从拖选开头所在的词起重选，光标放到拖选最后一个字后面，候选栏就只给这几个字。
+ * 九键全拼：上拖单字用原句的字界和真实读音查同音字，不开第二个九键会话。
+ * 横拖多字保留 11-20 的操作，从开头所在的词起重选，光标放到拖选最后一个字后面。
  * 和 26 键一样，有了拖选就不再出长按拆词。九键双拼的注释是全拼、对不上数字键数，不打开。
  */
 internal fun usesT9DragReselect(profile: com.kingzcheung.xime.settings.InputProfile): Boolean =
@@ -310,6 +313,8 @@ fun KeyboardView(
     // 先保存离开键盘的记忆，再按进入键盘的记忆同步引擎。
     var lastAsciiContext by remember { mutableStateOf<AsciiKeyboardContext?>(null) }
     val inSettingsPreview = onPreviewArrangePositioned != null
+    val arrangePreview = if (inSettingsPreview && (page as? KeyboardPage.Overlay)?.route == OverlayRoute.ToolbarCustomize)
+        remember { ArrangePreviewBounds() } else null
     LaunchedEffect(viewState, inSettingsPreview) {
         val prevContext = lastAsciiContext
         val curContext = viewState.asciiContext()
@@ -400,6 +405,7 @@ fun KeyboardView(
     SideEffect {
         splitKeyboardGap.updateExposed(!(candidatePageExpanded || overlayVisible))
         splitKeyboardGap.updateFilled(inputPreferences.fillBlankAreas)
+        splitKeyboardGap.updateFooterHeight(with(resizeControlDensity) { state.bottomRowDp.dp.roundToPx().toFloat() })
         splitKeyboardGap.updateCorners(splitCornerPx, state.isFloatingMode || splitRoundedTop,
             state.isFloatingMode || splitRoundedBottom)
     }
@@ -473,6 +479,9 @@ fun KeyboardView(
         LocalSplitKeyboardGap provides splitKeyboardGap,
         LocalDpPerMillimeter provides rememberDpPerMillimeter(),
         LocalSplitGapPreview provides splitGapPreview.takeIf { resizeActive },
+        LocalSplitJoinMotion provides if (resizeActive) remember(state.isFloatingMode, screenW, screenH) {
+            SplitJoinMotion()
+        } else null,
         LocalFloatingBottomClearance provides if (state.isFloatingMode) floatingBottomClearance else null,
         com.kingzcheung.xime.ui.theme.LocalMaterialPalette provides
             com.kingzcheung.xime.ui.theme.MaterialPalette(keyboardBgColor, accentColor),
@@ -605,8 +614,12 @@ fun KeyboardView(
         val previewPaddingDp = remember(sessionKey) { mutableIntStateOf(initialPadding) }
         // 调节界面里转动的角度：只在本次调节里改，确认才写回，取消即丢。
         val resizeRotation = remember(sessionKey) { mutableFloatStateOf(if (state.isFloatingMode) state.floatingRotation else 0f) }
-        val renderedBottomPaddingDp = if (resizeActive && !state.isFloatingMode)
-            previewPaddingDp.intValue else state.keyboardBottomPaddingDp
+        // 按钮栏已包含底部留白，各键盘页和展开候选不再各自留第二行。
+        val renderedBottomPaddingDp = when {
+            resizeActive && !state.isFloatingMode -> previewPaddingDp.intValue
+            state.bottomRowDp > 0 -> 0
+            else -> state.keyboardBottomPaddingDp
+        }
         // 调节键盘时底部留白在被拖动改高度，不当移光标区。
         val bottomLiftCursorOn = inputPreferences.bottomLiftCursor && !resizeActive && !state.isFloatingMode
 
@@ -662,6 +675,9 @@ fun KeyboardView(
         onCornerTap = callbacks.onKeyboardResize,
         onCornerHandlesPositioned = onCornerHandlesPositioned,
         sidesFilled = inputPreferences.fillBlankAreas && !state.handwritingExpanded,
+        // 分体两半按屏幕对称：挖孔或横屏导航栏只在一边时，另一边也往里让同样多。
+        symmetricSides = inputPreferences.splitKeyboardEnabled && !state.handwritingExpanded &&
+            supportsSplitKeyboard(state.currentSchemaId, state.isAsciiMode),
     ) {
         // 候选栏随键盘半速放大：按卡片实际尺寸算，调节尺寸时跟着预览走；剪贴板上拉和搜索时卡片临时变高，不跟。
         val barScaleFrozen = LocalClipboardPanelExpansion.current != null || state.clipboardSearchVisible
@@ -681,12 +697,25 @@ fun KeyboardView(
         val backgroundBleed = LocalFloatingBackgroundBleed.current?.takeIf { state.isFloatingMode }
         val bleedPx = if (contentPaint != null) backgroundBleed?.px ?: 0 else 0
         SideEffect { backgroundBleed?.consumed = contentPaint != null }
+        // 展开候选页上手写笔画筛选：笔迹画在整块键盘上面（坐标换到这一层）。
+        val candidateStrokeInk = remember { androidx.compose.runtime.mutableStateListOf<com.kingzcheung.xime.handwriting.StrokePoint>() }
+        var candidateStrokeRoot by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+        val candidateStrokeInkColor = com.kingzcheung.xime.handwriting.rememberHandwritingInk(keyboardBgColor)
+        fun updateCandidateStrokeInk(point: androidx.compose.ui.geometry.Offset?) {
+            if (point == null) candidateStrokeInk.clear()
+            else (point - candidateStrokeRoot).let { candidateStrokeInk.add(com.kingzcheung.xime.handwriting.StrokePoint(it.x, it.y)) }
+        }
         Box(modifier = Modifier.fillMaxSize().then(contentModifier)
             .then(if (contentPaint == null) Modifier else Modifier.bleedBottomOut(bleedPx).then(contentPaint).bleedBottomIn(bleedPx))
-            .inlineQuickActionGestures(inlineEditor).onSizeChanged { size ->
+            .inlineQuickActionGestures(inlineEditor)
+            .onGloballyPositioned { candidateStrokeRoot = it.localToRoot(androidx.compose.ui.geometry.Offset.Zero) }
+            .drawWithContent {
+                drawContent()
+                renderStrokes(emptyList(), candidateStrokeInk, candidateStrokeInkColor, transparentPaper = true)
+            }.onSizeChanged { size ->
             if (!barScaleFrozen && size.width > 0 && size.height > 0) {
                 candidateBarScaleState.floatValue = candidateBarScale(size.width / resizeControlDensity.density,
-                    candidateBarScalePanelHeightDp(size.height / resizeControlDensity.density, renderedBottomPaddingDp, toolPanelAboveDp))
+                    candidateBarScalePanelHeightDp(size.height / resizeControlDensity.density, renderedBottomPaddingDp + state.bottomRowDp, toolPanelAboveDp))
             }
         }) {
         if (backgroundMotion != null && backgroundImageSlot != null) {
@@ -706,6 +735,28 @@ fun KeyboardView(
         }
         var preeditEditSession by remember(state.inputSessionId, state.currentSchemaId, state.isAsciiMode) {
             mutableStateOf<com.kingzcheung.xime.rime.PinyinEditSession?>(null)
+        }
+        val strokeTable = rememberCandidateStrokeTable()
+        var strokeCode by remember(state.inputSessionId, state.currentSchemaId) { mutableStateOf("") }
+        var strokeWindow by remember { mutableStateOf(false) }
+        var strokeDrawing by remember { mutableStateOf(false) }
+        var strokeRevision by remember { mutableIntStateOf(0) }
+        fun clearCandidateStroke() { strokeCode = ""; strokeWindow = false }
+        fun addCandidateStroke(code: Char) {
+            if (strokeTable == null) return
+            strokeCode += code
+            strokeWindow = true
+            strokeRevision++
+        }
+        LaunchedEffect(strokeRevision, strokeDrawing) {
+            if (strokeWindow && !strokeDrawing) { kotlinx.coroutines.delay(1000); strokeWindow = false }
+        }
+        LaunchedEffect(candidatePageExpanded, state.inputSessionId, state.currentSchemaId) {
+            if (!candidatePageExpanded) { strokeCode = ""; strokeWindow = false }
+        }
+        LaunchedEffect(state.inputSessionId) {
+            snapshotFlow { candidateState.value.inputText to candidateState.value.associationCandidates }
+                .drop(1).collect { strokeCode = ""; strokeWindow = false }
         }
         var sentenceEdit by remember(state.inputSessionId, state.currentSchemaId, state.isAsciiMode) {
             mutableStateOf<com.kingzcheung.xime.service.SentenceEditSession?>(null)
@@ -750,6 +801,7 @@ fun KeyboardView(
         var sentenceWord by remember { mutableStateOf("") }
         var sentenceWordCode by remember { mutableStateOf("") }
         var sentenceConfirmed by remember { mutableStateOf(emptyList<com.kingzcheung.xime.rime.RimeEngine.SentenceEditCandidate>()) }
+        LaunchedEffect(sentenceEdit, sentenceCode) { clearCandidateStroke() }
         var sentenceWords by remember { mutableStateOf(emptyList<com.kingzcheung.xime.rime.RimeEngine.SentenceEditCandidate>()) }
         var sentenceWordsCode by remember { mutableStateOf<String?>(null) }
         var sentenceWordsSelection by remember { mutableStateOf(emptyList<com.kingzcheung.xime.rime.PinyinSyllableOption>()) }
@@ -773,6 +825,13 @@ fun KeyboardView(
                 sentenceSelected = emptyList()
             }
             val selected = sentenceSelected
+            // Typing or deleting clears sentenceWordCode. Restore the original
+            // synchronously so Space cannot race a lookup or accept a stale prefix.
+            val original = owner.retypedOriginal(code, sentenceConfirmed.isNotEmpty(), selected.isNotEmpty())
+            if (original != null) {
+                sentenceWord = original.text
+                sentenceWordCode = original.code
+            }
             val request = ++sentenceRequest
             callbacks.onSentenceCandidates?.invoke(owner, code, selected, sentenceConfirmed.joinToString("") { it.code }) { result ->
                 if (sentenceEdit === owner && request == sentenceRequest) {
@@ -780,7 +839,7 @@ fun KeyboardView(
                     sentenceWordsCode = code
                     sentenceWordsSelection = selected
                     sentenceOptions = result.options
-                    if (code != owner.originalCode || selected.isNotEmpty()) {
+                    if (original == null) {
                         val preferred = result.words.firstOrNull { it.code == code } ?: result.words.firstOrNull()
                         sentenceWord = preferred?.text.orEmpty()
                         sentenceWordCode = preferred?.code.orEmpty()
@@ -790,6 +849,7 @@ fun KeyboardView(
         }
         fun closeSentenceEdit() {
             sentenceEdit?.let { callbacks.onEndSentencePreview?.invoke(it) }
+            clearCandidateStroke()
             sentenceEdit = null
             callbacks.onSentenceHorizontalDelete = null
             sentenceWords = emptyList()
@@ -811,6 +871,12 @@ fun KeyboardView(
             if (sentenceApplying) return
             val code = segments.joinToString("") { it.code }
             val word = segments.joinToString("") { it.text }
+            if (owner.t9SameReading && candidateState.value.let { it.engineRevision != owner.snapshot.revision ||
+                    it.candidates.firstOrNull() != owner.snapshot.sentence }) {
+                closeSentenceEdit()
+                viewModel.setCandidatePageExpanded(false)
+                return
+            }
             if (code == owner.originalCode && word == owner.originalWord) {
                 closeSentenceEdit()
                 viewModel.setCandidatePageExpanded(false)
@@ -829,6 +895,18 @@ fun KeyboardView(
         fun selectSentenceCandidate(candidate: com.kingzcheung.xime.rime.RimeEngine.SentenceEditCandidate, commit: Boolean = false) {
             val owner = sentenceEdit ?: return
             if (sentenceApplying || candidate.code.isEmpty() || !sentenceCode.startsWith(candidate.code)) return
+            clearCandidateStroke()
+            if (owner.t9SameReading) {
+                if (candidate.code != owner.originalCode || candidate.text.length != 1) return
+                // A tap previews the whole sentence. Cancel/delete still leaves
+                // the original T9 buffer, undo history and learning untouched.
+                if (commit) finishSentenceEdit(true, listOf(candidate))
+                else {
+                    sentenceWord = candidate.text
+                    sentenceWordCode = candidate.code
+                }
+                return
+            }
             val segments = sentenceConfirmed + candidate
             val remaining = sentenceCode.drop(candidate.code.length).trimStart('\'')
             if (remaining.isEmpty()) {
@@ -937,6 +1015,14 @@ fun KeyboardView(
                 when {
                     owner == null -> false
                     sentenceApplying -> true
+                    owner.t9SameReading -> when (key) {
+                        "space", "enter" -> { applySentenceEdit(true); true }
+                        else -> {
+                            closeSentenceEdit()
+                            viewModel.setCandidatePageExpanded(false)
+                            key == "delete" || key == "clear_all" || key == "clear_composition"
+                        }
+                    }
                     key == "space" || key == "enter" -> { applySentenceEdit(false); true }
                     key == "clear_all" || key == "clear_composition" -> {
                         sentenceCode = ""
@@ -1055,6 +1141,12 @@ fun KeyboardView(
                 is ToolbarButtonItem.Builtin -> when (item.button) {
                     ToolbarButton.EMOJI -> ({ viewModel.toggleOverlay(OverlayRoute.Emoji) })
                     ToolbarButton.CLIPBOARD -> ({ viewModel.toggleOverlay(OverlayRoute.Clipboard(0)) })
+                    ToolbarButton.PHRASES -> ({
+                        // 打开时落在排在最前的分组（没有分组就是「全部」）；剪贴板开着时点它就收起。
+                        if ((page as? KeyboardPage.Overlay)?.route !is OverlayRoute.Clipboard)
+                            com.kingzcheung.xime.clipboard.ClipboardGroupStore.getInstance(quickContext).openFirstGroup()
+                        viewModel.toggleOverlay(OverlayRoute.Clipboard(0))
+                    })
                     ToolbarButton.OCR -> ({
                         com.kingzcheung.xime.ocr.OcrGallerySelection.uri.value = null
                         viewModel.toggleOverlay(OverlayRoute.Ocr)
@@ -1075,6 +1167,8 @@ fun KeyboardView(
                     ToolbarButton.CAPTION -> if (com.kingzcheung.xime.ui.caption.CaptionPlugin.isActive(quickContext))
                         ({ viewModel.closeOverlay(); com.kingzcheung.xime.ui.caption.CaptionActivity.open(quickContext) }) else return null
                     ToolbarButton.ARRANGE -> ({ viewModel.showOverlay(OverlayRoute.ToolbarCustomize) })
+                    ToolbarButton.TYPO_REPORT -> ({ viewModel.closeOverlay(); callbacks.onTypoReport?.invoke() })
+                    ToolbarButton.FEEDBACK_LOG -> ({ viewModel.closeOverlay(); callbacks.onFeedbackLog?.invoke() })
                     // 布局手势开关只在适用的布局出现；排列页用同一规则（[quickAction] 为 null 即不列出）。
                     ToolbarButton.GLIDE, ToolbarButton.T9_FLICK, ToolbarButton.FOURTEEN_SWIPE,
                     ToolbarButton.KANA_HINTS, ToolbarButton.FLICK_DISC ->
@@ -1127,6 +1221,8 @@ fun KeyboardView(
                         else callbacks.onOpenToolPanel?.invoke(item.pluginId)
                     }
                 })
+                // 空位只占一格：工具栏、菜单里都不画按钮也不能点（见 ToolbarActionButton、MenuItemButton）。
+                is ToolbarButtonItem.Blank -> ({})
             }
             val settingsEntry = com.kingzcheung.xime.ui.settings.menuSettingsEntry(item)
             val openSettings: (() -> Unit)? = settingsEntry?.let { entry -> {
@@ -1147,7 +1243,7 @@ fun KeyboardView(
                 else item is ToolbarButtonItem.Builtin && when (item.button) {
                 ToolbarButton.EDIT -> (page as? KeyboardPage.Overlay)?.route == OverlayRoute.Edit
                 ToolbarButton.EMOJI -> (page as? KeyboardPage.Overlay)?.route == OverlayRoute.Emoji
-                ToolbarButton.CLIPBOARD -> (page as? KeyboardPage.Overlay)?.route is OverlayRoute.Clipboard
+                ToolbarButton.CLIPBOARD, ToolbarButton.PHRASES -> (page as? KeyboardPage.Overlay)?.route is OverlayRoute.Clipboard
                 ToolbarButton.OCR -> (page as? KeyboardPage.Overlay)?.route == OverlayRoute.Ocr
                 ToolbarButton.SYMBOL -> (page as? KeyboardPage.Overlay)?.route == OverlayRoute.Symbol
                 ToolbarButton.SCHEMA -> (page as? KeyboardPage.Overlay)?.route == OverlayRoute.SchemaList
@@ -1170,14 +1266,20 @@ fun KeyboardView(
         }
         // 无痕只在它自己的位置（工具栏或菜单）显示开启状态，不额外插入图标。
         val toolbarQuickActions = (if (inlineEditor.active) inlineEditor.toolbar else state.toolbarButtons).mapNotNull(::quickAction)
-        val menuQuickActions = (if (inlineEditor.active) inlineEditor.menu else state.menuButtons).mapNotNull(::quickAction)
+        // 底部按钮栏开着却显示不出来（横屏、悬浮、高度不够）时，那几个按钮放进菜单「排列」前面；直接编辑时不放（底部那排原样保留）。
+        val menuQuickActions = (if (inlineEditor.active) inlineEditor.menu
+            else if (state.bottomRowDp > 0) state.menuButtons
+            else QuickActionLayout.menuWithBottom(state.menuButtons, state.bottomButtons)).mapNotNull(::quickAction)
         val unusedQuickActions = if (inlineEditor.active) inlineEditor.unused.mapNotNull(::quickAction) else emptyList()
         val startInlineEditing: (() -> Unit)? = callbacks.onUpdateQuickActions?.takeIf { inlineEditingEnabled }?.let { {
             toolbarFeedback()
-            inlineEditor.start(QuickActionLayout(state.toolbarButtons, state.menuButtons),
-                toolbarQuickActions.map { it.item.id }, menuQuickActions.map { it.item.id },
+            inlineEditor.start(QuickActionLayout(state.toolbarButtons, state.menuButtons, state.bottomButtons),
+                toolbarQuickActions.map { it.item.id }, state.menuButtons.mapNotNull(::quickAction).map { it.item.id },
                 (ToolbarButton.CUSTOMIZABLE.map { it.id } + state.toolbarPluginButtons.map { it.id })
-                    .distinct().filter { quickAction(it) != null })
+                    .distinct().filter { quickAction(it) != null } +
+                    // 「不使用」里放一个空位，可以加进菜单当占位。
+                    listOfNotNull(com.kingzcheung.xime.keyboard.ToolbarBlanks.nextFree(
+                        state.toolbarButtons + state.menuButtons + state.bottomButtons)))
         } }
         // 面板高度包含工具栏/候选栏；按键区只分配剩余高度。
         // Service 以整张卡片顶部上报避让区域，不能只上报按键区。
@@ -1228,9 +1330,37 @@ fun KeyboardView(
             LaunchedEffect(isHandwritingPage, state.inputSessionId, state.inputProfile.language) {
                 clearHandwriting()
             }
-            val showHandwritingCandidates = isHandwritingPage && handwritingCandidates.isNotEmpty()
+            // 键盘上手写（12-04，和角标上下滑、滑行三选一）：中文键盘上开着、没在手写板上时，键盘层接笔画，
+            // 认出的字和手写板一样进 handwritingPending、候选栏。KeyboardLayout 再挡掉 14 键、注音等（见 LocalKeyboardInk）。
+            val keyboardInkOn = inputPreferences.keyboardHandwritingActive && !isHandwritingPage && !state.isAsciiMode &&
+                state.inputProfile.language == InputLanguage.CHINESE && underlyingPage is KeyboardPage.Main
+            // 认完以后的按键（[HandwritingInputSession.press] 先认完这一笔再交过来）：同手写板，空格上屏首选，删除删候选。
+            // 按键处理写在下面键盘那一段（要用到 fullScreenOnKeyPress），这里只留个位置；不是 State，改它不重组。
+            val keyboardInkKey = remember { arrayOfNulls<(String) -> Unit>(1) }
+            val keyboardInk = if (!keyboardInkOn) null else rememberKeyboardInk(
+                sessionKey = state.inputSessionId,
+                canStart = { !candidateState.value.isComposing },
+                inkColor = com.kingzcheung.xime.handwriting.rememberHandwritingInk(keyboardBgColor),
+                onNewCharacter = { handwritingPending.newInk() },
+                onRecognition = { segments ->
+                    handwritingPending.append(segments)
+                    refreshHandwritingCandidates()
+                },
+                onPreview = { segments ->
+                    handwritingPending.preview(segments)
+                    refreshHandwritingCandidates()
+                },
+                onKey = { key -> keyboardInkKey[0]?.invoke(key) },
+            )
+            // 没认出字（笔画太乱、模型没就绪）：清掉笔迹，字母键马上能打字，不卡在「接着写」的状态。
+            LaunchedEffect(keyboardInk) {
+                val session = keyboardInk?.session ?: return@LaunchedEffect
+                snapshotFlow { session.phase }.collect { if (it == HandwritingPhase.NO_RESULT) session.clear() }
+            }
+            val keyboardInkPending = keyboardInk != null && handwritingCandidates.isNotEmpty()
+            val showHandwritingCandidates = (isHandwritingPage || keyboardInkPending) && handwritingCandidates.isNotEmpty()
             // 中文手写候选的注释是读音（带声调），忘了读音的字写出来对一下；释义模式下也显示读音。
-            val handwritingChinese = isHandwritingPage && state.inputProfile.language == InputLanguage.CHINESE
+            val handwritingChinese = (isHandwritingPage || keyboardInkPending) && state.inputProfile.language == InputLanguage.CHINESE
             val wubiHints = handwritingChinese && inputPreferences.handwritingWubiHints &&
                 state.inputProfile.scheme in setOf(com.kingzcheung.xime.settings.InputScheme.WUBI,
                     com.kingzcheung.xime.settings.InputScheme.WUBI_PINYIN)
@@ -1263,11 +1393,14 @@ fun KeyboardView(
                 )
             } else if (state.showQuickSendForm) {
                 val clipboardGroups = com.kingzcheung.xime.clipboard.ClipboardGroupStore.getInstance(LocalContext.current)
-                // Opened from a group's tab: the record goes into that group and is not fixed, so the title says so.
-                val formTitle = remember(state.quickSendEditingItemId) {
-                    if (state.quickSendEditingItemId != null) "编辑剪贴板"
-                    else clipboardGroups.addTargetGroup()?.let { "新增到「${it.name}」" } ?: "新增固定"
+                // Keep the title tied to the destination selected when opening the form.
+                val formGroup = remember(state.quickSendEditingItemId) {
+                    if (state.quickSendEditingItemId == null) clipboardGroups.addTargetGroup() else null
                 }
+                val formTitle = if (state.quickSendEditingItemId != null) "编辑剪贴板"
+                    else formGroup?.let { "新增到「${it.name}」" } ?: "新增固定"
+                val formScope = rememberCoroutineScope()
+                val submission = remember(state.quickSendEditingItemId) { ClipboardFormSubmission() }
                 QuickSendFormArea(
                     title = formTitle,
                     backgroundColor = Color.Transparent,
@@ -1279,17 +1412,16 @@ fun KeyboardView(
                     cardBgColor = keyBgColor,
                     editingItemId = state.quickSendEditingItemId,
                     onClose = { text: String, code: String ->
-                        android.util.Log.d("QuickSendForm", "onClose: textLen=${text.length}, editingId=${state.quickSendEditingItemId}, showForm=${state.showQuickSendForm}")
-                        val result = submitClipboardDraft(
-                            text, code, state.quickSendEditingItemId,
-                            // Added from a group's tab: the new record goes into that group (not fixed).
-                            add = { newText, newCode -> viewModel.addPinnedText(newText, newCode, clipboardGroups.takeAddTarget()) },
-                            update = viewModel::updateClipboardItem,
-                        )
-                        if (result == ClipboardDraftSaveResult.ACCEPTED) {
-                            callbacks.onHideQuickSendForm?.invoke()
-                        } else {
-                            QuickSendFormEditTextHolder.editText?.apply {
+                        formScope.launch {
+                            val result = submission.save(text, code, state.quickSendEditingItemId,
+                                add = { body, trigger -> viewModel.savePinnedText(body, trigger, formGroup?.id) },
+                                update = viewModel::updateClipboardItem,
+                            ) ?: return@launch
+                            if (result == ClipboardDraftSaveResult.ACCEPTED) {
+                                clipboardGroups.takeAddTarget()
+                                formGroup?.let { clipboardGroups.setReturnTab("group:${it.id}") }
+                                callbacks.onHideQuickSendForm?.invoke()
+                            } else QuickSendFormEditTextHolder.editText?.apply {
                                 error = result.errorMessage
                                 requestFocus()
                             }
@@ -1358,16 +1490,25 @@ fun KeyboardView(
 
             // 剪贴板搜索：键盘尺寸和位置不变。搜索框就是工具面板（同一组件、同一位置）；
             // 上面是剪贴板，用剪贴板上拉展开的高度和动画打开，只显示搜索结果。
+            // 表情搜索用同一个搜索框、同一套边打边筛（11-29「剪贴板搜索应该是同一套」），上面换成表情。
             if (state.clipboardSearchVisible) {
                 val clipboardContext = androidx.compose.ui.platform.LocalContext.current
                 val clipboard = remember(clipboardContext) {
                     com.kingzcheung.xime.clipboard.ClipboardManager.getInstance(clipboardContext) }
-                ClipboardSearchResults(clipboard, candidateState, isT9Schema(state.currentSchemaId), state.inputProfile,
+                if (state.emojiSearch) EmojiSearchResults(clipboard, candidateState, isT9Schema(state.currentSchemaId),
+                    state.inputProfile, keyboardBgColor, keyTextColor,
+                    onSelect = { emoji ->
+                        val down = callbacks.onKeyPressDown
+                        if (down != null) down(emoji) else onHapticFeedback?.invoke()
+                        callbacks.onEmojiSearchSelect?.invoke(emoji)
+                    },
+                    modifier = Modifier.fillMaxWidth().height(state.clipboardSearchResultsHeight.dp))
+                else ClipboardSearchResults(clipboard, candidateState, isT9Schema(state.currentSchemaId), state.inputProfile,
                     state.clipboardItems, callbacks, viewModel::removeClipboardItems,
                     Modifier.fillMaxWidth().height(state.clipboardSearchResultsHeight.dp),
                     showControls = !state.clipboardSearchInline)
                 ToolPanel(
-                    title = "搜索剪贴板",
+                    title = if (state.emojiSearch) "搜索表情" else "搜索剪贴板",
                     isFocused = true,
                     backgroundColor = Color.Transparent,
                     textColor = keyTextColor,
@@ -1376,7 +1517,7 @@ fun KeyboardView(
                     onClose = { callbacks.onClipboardSearchClose?.invoke() },
                     onFocusChange = { focused -> callbacks.onToolPanelFocusChange?.invoke(focused) },
                     heightDp = clipboardSearchPanelHeight(state.clipboardSearchInline),
-                    hint = "文字或拼音首字母",
+                    hint = if (state.emojiSearch) "中文、拼音首字母或英文" else "文字或拼音首字母",
                     statusText = "",
                     singleLine = true,
                     onTextChange = { clipboard.boardQuery.value = it },
@@ -1405,10 +1546,10 @@ fun KeyboardView(
             CompositionLocalProvider(LocalPreeditPopupLiftPx provides preeditLiftPx) { drawPreeditEditor?.invoke() }
 
             // 候选栏与展开页共用：展开页从同一版本中实际显示的候选之后接着排。
-            var visibleBarAssociations by remember(singleCharFilter) { mutableStateOf(emptyList<String>()) }
-            var visibleBarCandidates by remember(singleCharFilter) { mutableStateOf(emptyList<String>()) }
-            var visibleBarCandidateRevision by remember(singleCharFilter) { mutableLongStateOf(Long.MIN_VALUE) }
-            var visibleBarUsesExpanded by remember(singleCharFilter) { mutableStateOf(false) }
+            var visibleBarAssociations by remember(singleCharFilter, strokeCode) { mutableStateOf(emptyList<String>()) }
+            var visibleBarCandidates by remember(singleCharFilter, strokeCode) { mutableStateOf(emptyList<String>()) }
+            var visibleBarCandidateRevision by remember(singleCharFilter, strokeCode) { mutableLongStateOf(Long.MIN_VALUE) }
+            var visibleBarUsesExpanded by remember(singleCharFilter, strokeCode) { mutableStateOf(false) }
             LaunchedEffect(Unit) {
                 snapshotFlow { candidateState.value.inputText }.drop(1).collect {
                     visibleBarAssociations = emptyList()
@@ -1428,6 +1569,14 @@ fun KeyboardView(
                 candidateState.value.expandedCandidatesLoaded
 
             val cs = candidateState.value
+            val strokeActive = candidatePageExpanded && strokeCode.isNotEmpty() && strokeTable != null
+            val sentenceWordIndices = sentenceWords.indices.filter {
+                !strokeActive || strokeTable!!.matches(sentenceWords[it].text, strokeCode)
+            }
+            val associationIndices = cs.associationCandidates.indices.filter {
+                !strokeActive || strokeTable!!.matches(cs.associationCandidates[it], strokeCode)
+            }
+            val visibleAssociations = associationIndices.map { cs.associationCandidates[it] }
             val liveGlide = glideRimePreview.value
             val englishGlide = glideEnglishPreview.value
             androidx.compose.runtime.SideEffect { com.kingzcheung.xime.service.KeyLatencyProbe.composed() }
@@ -1437,9 +1586,9 @@ fun KeyboardView(
             val railExpanded = if (expandedDataMode) {
                 if (singleCharFilter) {
                     cs.expandedCandidates.withIndex()
-                        .mapNotNull { (i, c) -> if (c.text.isSingleCharacter()) i to c else null }
+                        .mapNotNull { (i, c) -> if (c.text.isSingleCharacter() && (!strokeActive || strokeTable!!.matches(c.text, strokeCode))) i to c else null }
                 } else {
-                    cs.expandedCandidates.withIndex().map { it.index to it.value }
+                    cs.expandedCandidates.withIndex().filter { !strokeActive || strokeTable!!.matches(it.value.text, strokeCode) }.map { it.index to it.value }
                 }
             } else {
                 emptyList()
@@ -1459,13 +1608,14 @@ fun KeyboardView(
                 cs.candidateFocus, cs.engineRevision, cs.candidateActions, state.inputProfile,
                 hardwareCandidateHighlight, glossRevision, glossChinese, glossSwap,
                 liveGlide, englishGlide, sentenceEdit, sentenceCode, sentenceWord, sentenceWords, sentenceConfirmed,
+                strokeActive, strokeCode, visibleAssociations, sentenceWordIndices, cs.auxCodeLabel, cs.isDeletionRecovery,
             ) {
                 if (sentenceEdit != null) {
                     val owner = sentenceEdit!!
                     CandidateBarState.ChineseCandidates(
-                        candidates = listOf(owner.sentence(sentenceReplacement(owner))) + sentenceWords.map { it.text },
+                        candidates = listOf(owner.sentence(sentenceReplacement(owner))) + sentenceWordIndices.map { sentenceWords[it].text },
                         comments = emptyList(), inputText = sentenceCode, preeditText = sentenceCode,
-                        hasMore = sentenceWords.isNotEmpty(),
+                        hasMore = sentenceWordIndices.isNotEmpty(),
                     )
                 } else if (showHandwritingCandidates) {
                     CandidateBarState.AssociationOnly(
@@ -1474,7 +1624,10 @@ fun KeyboardView(
                         highlightIndex = 0,
                     )
                 } else if (isHandwritingPage) {
-                    CandidateBarState.Idle
+                    // 笔迹确认后与拼音共用上屏联想；新笔迹的识别候选仍由上面的分支优先显示。
+                    if (handwritingChinese && visibleAssociations.isNotEmpty())
+                        CandidateBarState.AssociationOnly(candidates = visibleAssociations)
+                    else CandidateBarState.Idle
                 } else if (englishGlide != null) {
                     CandidateBarState.AssociationOnly(candidates = englishGlide.candidates, highlightIndex = 0)
                 } else if (liveGlide != null) {
@@ -1504,16 +1657,21 @@ fun KeyboardView(
                         glossChinese -> barTexts to CandidateGlossary.annotate(barTexts, barComments)
                         else -> barTexts to barComments
                     }
-                    CandidateBarState.from(
+                    if (strokeActive && !cs.isComposing && cs.associationCandidates.isNotEmpty() && visibleAssociations.isEmpty())
+                        CandidateBarState.AssociationOnly(candidates = emptyList())
+                    else CandidateBarState.from(
                         candidates = shownTexts,
                         candidateComments = shownComments,
                         inputText = cs.inputText,
-                        preeditText = cs.shownPreedit(state.inputProfile),
+                        // 辅助码只显示在拼音后面（“辅 ky·ˋ”），不进编码、不随回车上屏。
+                        preeditText = cs.shownPreedit(state.inputProfile).let { shown ->
+                            if (cs.auxCodeLabel.isEmpty() || shown.isEmpty()) shown else shown + " " + cs.auxCodeLabel
+                        },
                         isComposing = cs.isComposing,
                         associationCandidates = if (cs.showsTypedEnglishWord) {
                             listOf(cs.pendingEnglishText) + cs.associationCandidates
                         } else {
-                            cs.associationCandidates
+                            visibleAssociations
                         },
                         isShowingRecentClipboard = cs.isShowingRecentClipboard,
                         hasNextPage = cs.hasNextPage,
@@ -1527,6 +1685,7 @@ fun KeyboardView(
                         associationHighlightIndex = cs.focusedT9AssociationIndex,
                         // 英文补全不出 ▾，同 1.15.101（11-21 恢复）。
                         expandAssociations = cs.pendingEnglishText.isEmpty(),
+                        deletionRecovery = cs.isDeletionRecovery,
                     )
                 }
             }
@@ -1535,7 +1694,7 @@ fun KeyboardView(
             var previousBar by remember(state.inputSessionId) { mutableStateOf<CandidateBarState?>(null) }
             SideEffect {
                 if (candidateBarState is CandidateBarState.ChineseCandidates || candidateBarState is CandidateBarState.AssociationOnly) {
-                    previousBar = candidateBarState
+                    previousBar = candidateBarState.takeUnless { it is CandidateBarState.AssociationOnly && it.deletionRecovery }
                 } else if (candidateBarState is CandidateBarState.Idle && !predictionPending) {
                     previousBar = null
                 }
@@ -1561,10 +1720,12 @@ fun KeyboardView(
             // 「拼音显示声调」：双拼显示按键时拼音是按键不是拼法，不标。
             val preeditToneData = rememberPreeditToneData(inputPreferences.preeditTones &&
                 !(correctionScheme != null && doublePinyinKeysShown))
-            // 「显示自造词角标」关着时不画小圆点，候选宽度也按没角标算；学习照常。
-            val learnedMarkVisible = rememberLearnedMarkVisible()
+            // 「学习标记」选了关时不画，候选宽度也按没标记算；学习照常。选了笔画小铅笔，否则小圆点。
+            val learnedMarkStyle = rememberLearnedMarkStyle()
             androidx.compose.runtime.CompositionLocalProvider(
-                LocalLearnedCandidates provides if (learnedMarkVisible) cs.learnedCandidates else emptySet(),
+                LocalLearnedCandidates provides if (learnedMarkStyle != com.kingzcheung.xime.settings.LearnedMarkStyle.OFF)
+                    cs.learnedCandidates else emptySet(),
+                LocalLearnedMarkPen provides (learnedMarkStyle == com.kingzcheung.xime.settings.LearnedMarkStyle.PEN),
                 LocalCorrectedCandidates provides correctionMarks,
                 LocalPreeditLineCorrections provides if (lineCorrected) allCorrectionMarks else emptyMap(),
                 LocalPreeditToneData provides preeditToneData,
@@ -1581,7 +1742,10 @@ fun KeyboardView(
                 LocalCorrectionFullScheme provides correctionScheme.takeIf { !doublePinyinKeysShown }) {
             ScaledCandidateBar(candidateBarScaleState.floatValue) {
             CandidateBar(
-                modifier = Modifier.then(if (holdingBar) Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
+                modifier = Modifier.candidateStrokeGesture(candidatePageExpanded && !state.isAsciiMode &&
+                    !showHandwritingCandidates && strokeTable != null, ::addCandidateStroke,
+                        { strokeDrawing = it }, ::updateCandidateStrokeInk)
+                    .then(if (holdingBar) Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
@@ -1589,6 +1753,8 @@ fun KeyboardView(
                         }
                     }
                 } else Modifier)
+                    .then(if (arrangePreview == null || onPreviewArrangePositioned == null) Modifier
+                        else Modifier.onGloballyPositioned { arrangePreview.positioned(it, true, onPreviewArrangePositioned) })
                     .clipboardPanelExpandGesture().drawWithContent {
                     drawContent()
                     InputLatencyTrace.finish(candidateState.value.traceEventId, "draw-submitted")
@@ -1601,6 +1767,7 @@ fun KeyboardView(
                 directEnglishInput = state.isAsciiMode || state.inputProfile.typesLettersDirectly,
                 page = barPage,
                 candidatePageExpanded = candidatePageExpanded,
+                strokeFilterLabel = if (strokeActive) candidateStrokeLabel(strokeCode) else "",
                 commentsAreGlosses = glossChinese && CandidateGlossary.isLoaded,
                 showNumberLabels = hardwareKeyboardConnected && !state.isAsciiMode && cs.pendingEnglishText.isEmpty() &&
                     !showHandwritingCandidates && !expandedDataMode,
@@ -1619,6 +1786,7 @@ fun KeyboardView(
                     selectedTextColor = candidateSelectedTextColor,
                     isDarkTheme = state.isDarkTheme,
                     preeditBackgroundColor = keyBgColor,
+                    preservePreeditSeparators = state.inputProfile.layout.kind == com.kingzcheung.xime.settings.LayoutKind.T9,
                 ),
                 callbacks = CandidateBarCallbacks(
                     onVisibleCandidatesChanged = {
@@ -1627,8 +1795,13 @@ fun KeyboardView(
                         visibleBarUsesExpanded = expandedDataMode
                     },
                     onVisibleAssociationsChanged = { visibleBarAssociations = it },
-                    onReorderToolbar = if (inlineEditor.active) null else callbacks.onUpdateToolbarButtons,
+                    onReorderToolbar = if (inlineEditor.active) null else callbacks.onUpdateToolbarButtons?.let { save ->
+                        { ids -> save(reorderVisibleToolbar(state.toolbarButtons, ids)) }
+                    },
                     onCancelInput = {
+                        if (sentenceApplying && sentenceEdit?.t9SameReading == true) return@CandidateBarCallbacks
+                        if (cs.isDeletionRecovery && cs.deletionRecovery !== candidateState.value.associationCandidates) return@CandidateBarCallbacks
+                        if (strokeActive) { clearCandidateStroke(); return@CandidateBarCallbacks }
                         if (sentenceEdit != null) {
                             closeSentenceEdit()
                             viewModel.setCandidatePageExpanded(false)
@@ -1664,23 +1837,24 @@ fun KeyboardView(
                     onCandidateSelect = select@{ index ->
                         if (sentenceEdit != null) {
                             if (index == 0) applySentenceEdit(true)
-                            else if (sentenceWordsCode == sentenceCode && sentenceWordsSelection == sentenceSelected) sentenceWords.getOrNull(index - 1)?.let { selectSentenceCandidate(it) }
+                            else if (sentenceWordsCode == sentenceCode && sentenceWordsSelection == sentenceSelected)
+                                sentenceWordIndices.getOrNull(index - 1)?.let { sentenceWords.getOrNull(it) }?.let { selectSentenceCandidate(it) }
                             return@select
                         }
                         if (liveGlide != null || englishGlide != null) return@select
-                        if (!showHandwritingCandidates && !callbacks.isCandidateSnapshotCurrent(cs)) return@select
+                        val global = !showHandwritingCandidates && expandedDataMode && !cs.showsCalculator
+                        // 单字筛选后的栏内位置要先还原成所见列表的全局位置，再核对这一个词。
+                        val original = if (global) railExpanded.getOrNull(index)?.first ?: return@select else index
+                        val selected = if (showHandwritingCandidates || callbacks.isCandidateSnapshotCurrent(cs)) original
+                            else callbacks.candidateMenu.updatedTapIndex(cs, original, global) ?: return@select
                         closePreeditEditor()
                         if (showHandwritingCandidates && index in handwritingCandidates.indices) {
                             selectHandwriting(index)
-                        } else if (expandedDataMode && !cs.showsCalculator) {
-                            // 展开态候选栏数据源=全量列表（筛选态为其单字子列表）：
-                            // 位置索引经 railExpanded 换算全局索引再走全局链路
-                            val globalIndex = railExpanded.getOrNull(index)?.first
-                            if (globalIndex != null) {
-                                callbacks.onGlobalCandidateSelect?.invoke(globalIndex)
-                            }
+                        } else if (global) {
+                            callbacks.onGlobalCandidateSelect?.let { clearCandidateStroke(); it(selected) }
                         } else {
-                            callbacks.onCandidateSelect(index)
+                            clearCandidateStroke()
+                            callbacks.onCandidateSelect(selected)
                         }
                     },
                     onCandidateStripScrolled = {
@@ -1711,7 +1885,10 @@ fun KeyboardView(
                         } else if (!word.isNullOrEmpty()) {
                             val parts = sentenceParts(callbacks, cs, word, first = (railEntry?.first ?: index) == 0, state.inputProfile, inputPreferences.sentenceDragEdit)
                             deletePending = DeletePendingWord(word, pin = pinChoice(callbacks, cs, word), parts = parts) {
-                                if (!callbacks.isCandidateSnapshotCurrent(cs)) return@DeletePendingWord
+                                if (!callbacks.isCandidateSnapshotCurrent(cs)) {
+                                    android.widget.Toast.makeText(keyboardContext, "选词状态已变化，请重试", android.widget.Toast.LENGTH_SHORT).show()
+                                    return@DeletePendingWord
+                                }
                                 if (railEntry != null) {
                                     callbacks.onGlobalCandidateDelete?.invoke(railEntry.first)
                                 } else {
@@ -1720,12 +1897,19 @@ fun KeyboardView(
                             }
                         }
                     },
+                    allowSingleCharacterEdit = usesSentenceDragEdit(state.inputProfile) || usesT9DragReselect(state.inputProfile),
                     onSentenceSelectionChange = { start, end -> updateSentenceDrag(start, end, cs.engineRevision) },
                     onSentenceSelectionEnd = ::endSentenceDrag,
                     onSentenceSelection = if (sentenceEdit == null && !showHandwritingCandidates && !glossSwap &&
-                        !state.isAsciiMode && usesSentenceDragEdit(state.inputProfile) &&
+                        !state.isAsciiMode && (usesSentenceDragEdit(state.inputProfile) ||
+                            usesT9DragReselect(state.inputProfile) && callbacks.onReselectSentenceRange != null) &&
                         !expandedDataMode && sentenceDragApplies(cs.candidates.firstOrNull(), inputPreferences.sentenceDragEdit)) { start, end ->
-                        callbacks.onOpenSentenceEdit?.invoke(start, end, cs.engineRevision) { owner ->
+                        // 按字数不按 UTF-16 长度：补充平面的生僻字（𠮷）占两个 char，仍是一个字，走单字改。
+                        if (usesT9DragReselect(state.inputProfile) && spansSeveralCharacters(cs.candidates.firstOrNull(), start, end)) {
+                            val sentence = cs.candidates.firstOrNull()
+                            if (sentence != null && callbacks.isCandidateSnapshotCurrent(cs))
+                                callbacks.onReselectSentenceRange?.invoke(sentence, start, end)
+                        } else callbacks.onOpenSentenceEdit?.invoke(start, end, cs.engineRevision) { owner ->
                             if (owner != null && callbacks.isCandidateSnapshotCurrent(cs)) {
                                 closePreeditEditor()
                                 sentenceEdit = owner
@@ -1741,12 +1925,6 @@ fun KeyboardView(
                                 android.widget.Toast.makeText(quickContext, "这句话暂时无法按字对应编码", android.widget.Toast.LENGTH_SHORT).show()
                             }
                         }
-                    } else if (sentenceEdit == null && !showHandwritingCandidates && !glossSwap && !state.isAsciiMode &&
-                        usesT9DragReselect(state.inputProfile) && callbacks.onReselectSentenceRange != null &&
-                        !expandedDataMode && sentenceDragApplies(cs.candidates.firstOrNull(), inputPreferences.sentenceDragEdit)) { start, end ->
-                        val sentence = cs.candidates.firstOrNull()
-                        if (sentence != null && callbacks.isCandidateSnapshotCurrent(cs))
-                            callbacks.onReselectSentenceRange?.invoke(sentence, start, end)
                     } else null,
                     onClearAssociation = {
                         toolbarFeedback()
@@ -1757,6 +1935,7 @@ fun KeyboardView(
                         }
                     },
                     onLogoClick = {
+                        if (arrangePreview != null) return@CandidateBarCallbacks
                         toolbarFeedback()
                         viewModel.showOverlay(OverlayRoute.Menu)
                     },
@@ -1776,6 +1955,7 @@ fun KeyboardView(
                         }
                     },
                     onHideKeyboard = {
+                        if (arrangePreview != null) return@CandidateBarCallbacks
                         toolbarFeedback()
                         callbacks.onHideKeyboard?.invoke()
                         viewModel.resetKeyboard(state.isAsciiMode, state.currentSchemaId)
@@ -1806,7 +1986,11 @@ fun KeyboardView(
                         if (showHandwritingCandidates && index in handwritingCandidates.indices) {
                             selectHandwriting(index)
                         } else {
-                            callbacks.onAssociationSelect?.invoke(index)
+                            val sourceIndex = if (strokeActive) associationIndices.getOrNull(index) ?: return@select else index
+                            val current = candidateState.value
+                            if ((cs.isDeletionRecovery || current.isDeletionRecovery) &&
+                                cs.associationCandidates !== current.associationCandidates) return@select
+                            callbacks.onAssociationSelect?.let { clearCandidateStroke(); it(sourceIndex) }
                             // 展开着点栏里的联想和点展开页里的一样：上屏后收起。
                             if (candidatePageExpanded) viewModel.setCandidatePageExpanded(false)
                         }
@@ -1840,6 +2024,11 @@ fun KeyboardView(
                 // 数据源为服务层的跨页全量候选（expandedCandidates），行分组惰性渲染
                 // （LazyColumn 只画可见行），可上下滑动 + 翻页键滚动一屏，不驱动 rime 翻页。
                 val allExpanded = candidateState.value.expandedCandidates
+                val strokeActive = strokeCode.isNotEmpty() && strokeTable != null
+                val associationIndices = cs.associationCandidates.indices.filter {
+                    !strokeActive || strokeTable!!.matches(cs.associationCandidates[it], strokeCode)
+                }
+                val visibleAssociations = associationIndices.map { cs.associationCandidates[it] }
                 // 左栏符号复刻当前键盘左栏：九键/笔画各自的可自定义 side_symbols
                 // （configVersion 参与重组，保证设置改动后刷新）；其余布局用默认快捷符号
                 val configVersion by KeysConfigHelper.configVersion.collectAsStateWithLifecycle()
@@ -1911,7 +2100,7 @@ fun KeyboardView(
                     finally { if (request == syllableRequest) syllableRequest++ }
                 }
                 val railPinyinOptions =
-                    if (isT9Layout) t9Controller.firstOptions.map { it.pinyin }
+                    if (isT9Layout) t9Controller.firstOptions.map { it.label }
                     else syllableChoices?.labels.orEmpty()
                 val railPinyinNear = if (isT9Layout) t9Controller.firstOptions.map { it.near } else emptyList()
                 val railSelectedPinyinIndex =
@@ -1922,8 +2111,10 @@ fun KeyboardView(
                 // 仅过滤并保留引擎索引；换行在候选区测得实际可用宽度后进行。
                 val glossExpanded = !state.isAsciiMode && state.inputProfile.language == InputLanguage.CHINESE
                 val expandedGlossRevision = CandidateGlossary.revision
-                val currentEntries = remember(allExpanded, singleCharFilter, visibleBarCandidates, glossExpanded, expandedGlossRevision) {
-                    ExpandedCandidatePager.filterIndices(allExpanded, singleCharFilter).map { gi ->
+                val currentEntries = remember(allExpanded, singleCharFilter, visibleBarCandidates, glossExpanded, expandedGlossRevision, strokeCode, strokeTable, strokeActive) {
+                    ExpandedCandidatePager.filterIndices(allExpanded, singleCharFilter).filter { gi ->
+                        !strokeActive || strokeTable!!.matches(allExpanded[gi].text, strokeCode)
+                    }.map { gi ->
                         val comment = allExpanded[gi].comment
                         CandidateEntry(allExpanded[gi].text,
                             if (glossExpanded) CandidateGlossary.annotate(allExpanded[gi].text, comment) else comment, gi)
@@ -1932,7 +2123,7 @@ fun KeyboardView(
                         remainingCandidates(entries, visibleBarCandidates)
                     }
                 }
-                var lastExpandedFrame by remember(candidatePageOpening, state.inputSessionId, singleCharFilter) {
+                var lastExpandedFrame by remember(candidatePageOpening, state.inputSessionId, singleCharFilter, strokeCode) {
                     mutableStateOf(0L to emptyList<CandidateEntry>())
                 }
                 val expandedReady = cs.expandedCandidatesLoaded && visibleBarUsesExpanded &&
@@ -1962,13 +2153,20 @@ fun KeyboardView(
                 val barAssociationCount = visibleBarAssociations.size
                 // 栏里的联想序号：英文打字时第一个是已打的原词（[associationWordAt] 同一规矩），展开页接着往下排。
                 val barAssociationWords = if (cs.showsTypedEnglishWord)
-                    listOf(cs.pendingEnglishText) + cs.associationCandidates else cs.associationCandidates
+                    listOf(cs.pendingEnglishText) + visibleAssociations else visibleAssociations
                 CandidatePage(
                     state = CandidatePageState(
-                        candidates = sentenceEdit?.let { sentenceWords.mapIndexed { index, word -> CandidateEntry(word.text, globalIndex = index) } }
-                            ?: expandedEntries,
+                        candidates = sentenceEdit?.let {
+                            sentenceWords.mapIndexedNotNull { index, word ->
+                                if (!strokeActive || strokeTable!!.matches(word.text, strokeCode)) CandidateEntry(word.text, globalIndex = index) else null
+                            }
+                        } ?: expandedEntries,
                         engineRevision = displayedExpandedRevision,
                         associationCandidates = if (sentenceEdit != null) emptyList() else barAssociationWords.drop(barAssociationCount),
+                        strokeInputActive = strokeWindow && !state.isAsciiMode,
+                        onStroke = ::addCandidateStroke,
+                        onStrokeDrawing = { strokeDrawing = it },
+                        onStrokeInk = ::updateCandidateStrokeInk,
                         backgroundColor = keyboardBgColor,
                         textColor = candidateTextColor,
                         keyBackgroundColor = keyBgColor,
@@ -1985,6 +2183,7 @@ fun KeyboardView(
                         matchT9Geometry = isT9Layout,
                         qwertyGeometry = candidateQwerty,
                         floating = state.isFloatingMode,
+                        singleCharacterSourceSize = if (singleCharFilter) allExpanded.size else 0,
                     ),
                     callbacks = CandidatePageCallbacks(
                         // 展开页里左右划收回：只在「候选滑到头回弹展开」打开时有（11-21 他：默认关，同 1.15.101）。
@@ -2002,9 +2201,9 @@ fun KeyboardView(
                                 return@CandidatePageCallbacks
                             }
                             if (!expandedReady || !candidateState.value.expandedCandidatesLoaded) return@CandidatePageCallbacks
-                            if (!callbacks.isCandidateSnapshotCurrent(cs)) return@CandidatePageCallbacks
-                            // entry.globalIndex 即跨页全局索引（引擎侧 select_candidate）
-                            callbacks.onGlobalCandidateSelect?.invoke(entry.globalIndex)
+                            val selected = if (callbacks.isCandidateSnapshotCurrent(cs)) entry.globalIndex
+                                else callbacks.candidateMenu.updatedTapIndex(cs, entry.globalIndex, true) ?: return@CandidatePageCallbacks
+                            callbacks.onGlobalCandidateSelect?.let { clearCandidateStroke(); it(selected) }
                         },
                         onCandidateLongPress = { entry ->
                             if (sentenceEdit != null) return@CandidatePageCallbacks
@@ -2016,7 +2215,10 @@ fun KeyboardView(
                                 onHapticFeedback?.invoke()
                                 val parts = sentenceParts(callbacks, cs, word, first = entry.globalIndex == 0, state.inputProfile, inputPreferences.sentenceDragEdit)
                                 deletePending = DeletePendingWord(word, pin = pinChoice(callbacks, cs, word), parts = parts) {
-                                    if (!callbacks.isCandidateSnapshotCurrent(cs)) return@DeletePendingWord
+                                    if (!callbacks.isCandidateSnapshotCurrent(cs)) {
+                                        android.widget.Toast.makeText(keyboardContext, "选词状态已变化，请重试", android.widget.Toast.LENGTH_SHORT).show()
+                                        return@DeletePendingWord
+                                    }
                                     callbacks.onGlobalCandidateDelete?.invoke(entry.globalIndex)
                                 }
                             }
@@ -2024,15 +2226,24 @@ fun KeyboardView(
                         onToggleSingleCharFilter = {
                             onHapticFeedback?.invoke()
                             viewModel.toggleSingleCharFilter()
-                            if (viewModel.singleCharFilter.value) callbacks.onSingleCharFilterOn?.invoke()
                         }.takeIf { sentenceEdit == null && (cs.isComposing || cs.candidates.isNotEmpty()) },
+                        onMoreSingleCharacters = callbacks.onSingleCharFilterOn.takeIf {
+                            sentenceEdit == null && singleCharFilter && cs.expandedCandidatesLoaded &&
+                                (expandedReady || currentEntries.isEmpty())
+                        },
                         onAssociationSelect = select@{ index ->
-                            val sourceIndex = index + barAssociationCount
-                            val word = barAssociationWords.getOrNull(sourceIndex) ?: return@select
+                            val rawIndex = index + barAssociationCount
+                            val englishPrefix = if (cs.pendingEnglishText.isNotEmpty() && cs.englishReplaceSupported) 1 else 0
+                            val sourceIndex = if (strokeActive && rawIndex >= englishPrefix) {
+                                (associationIndices.getOrNull(rawIndex - englishPrefix) ?: return@select) + englishPrefix
+                            } else {
+                                rawIndex
+                            }
+                            val word = barAssociationWords.getOrNull(rawIndex) ?: return@select
                             val current = candidateState.value
                             if (cs.pendingEnglishText != current.pendingEnglishText ||
                                 com.kingzcheung.xime.service.associationWordAt(current, sourceIndex) != word) return@select
-                            callbacks.onAssociationSelect?.invoke(sourceIndex)
+                            callbacks.onAssociationSelect?.let { clearCandidateStroke(); it(sourceIndex) }
                             viewModel.setCandidatePageExpanded(false)
                         },
                         onRailPinyinSelect = { index ->
@@ -2041,6 +2252,7 @@ fun KeyboardView(
                                 val owner = sentenceEdit
                                 val option = sentenceOptions.getOrNull(index).takeIf { sentenceWordsCode == sentenceCode }
                                 if (owner != null && option != null) {
+                                    clearCandidateStroke()
                                     sentenceSelected = sentenceSelected.takeWhile { it.end <= option.start } + option
                                     refreshSentenceWords(owner)
                                 }
@@ -2069,7 +2281,17 @@ fun KeyboardView(
                             }
                         },
                         onDelete = {
-                            if (isT9Layout) {
+                            if (strokeCode.isNotEmpty()) {
+                                strokeCode = strokeCode.dropLast(1)
+                                if (strokeCode.isEmpty()) strokeWindow = false
+                            } else if (sentenceEdit?.t9SameReading == true) {
+                                // Expanded T9 normally deletes directly in the controller.
+                                // A draft owns this press; the underlying digits must not be edited.
+                                if (!sentenceApplying) {
+                                    closeSentenceEdit()
+                                    viewModel.setCandidatePageExpanded(false)
+                                }
+                            } else if (isT9Layout) {
                                 // 与九键键盘本体退格键（T9KeyboardLayout.handleDelete）
                                 // 完全同路径：T9 撤销模型（删未分配数字/撤销左栏选择/
                                 // 撤销上屏），buffer→rime 经 FlushRimeInput 同步；
@@ -2099,6 +2321,7 @@ fun KeyboardView(
                                 }
                             }
                         },
+                        onClearStrokeFilter = if (strokeCode.isNotEmpty()) ::clearCandidateStroke else null,
                         onClear = { callbacks.onKeyPress("clear_all", false) },
                         onEnter = {
                             callbacks.onKeyPress("enter", false)
@@ -2242,8 +2465,29 @@ fun KeyboardView(
                                 else -> callbacks.onKeyPress(key, false)
                             }
                         }
+                        // 键盘上手写有笔迹或候选时的按键：有笔迹先认完再按（session.press），有候选时同手写板——
+                        // 空格上屏首选不多打空格，删除删最后一个候选，回车、字母、标点先上屏首选再按；Shift 照常。
+                        val onKeyboardInkKey: (String) -> Unit = { key ->
+                            when {
+                                handwritingPending.size == 0 -> fullScreenOnKeyPress(key)
+                                key == "delete" -> { handwritingPending.deleteLast(); refreshHandwritingCandidates() }
+                                key == "clear_all" || key == "clear_composition" -> clearHandwriting()
+                                key == "space" -> confirmHandwriting()
+                                key.startsWith("shift") -> fullScreenOnKeyPress(key)
+                                else -> { confirmHandwriting(); fullScreenOnKeyPress(key) }
+                            }
+                        }
+                        keyboardInkKey[0] = onKeyboardInkKey
+                        val inkAwareOnKeyPress: (String) -> Unit = { key ->
+                            val ink = keyboardInk
+                            when {
+                                ink == null -> fullScreenOnKeyPress(key)
+                                ink.session.hasInk && !key.startsWith("shift") -> ink.session.press(key)
+                                else -> onKeyboardInkKey(key)
+                            }
+                        }
                         val currentOnKeyPress = when (keyboardState) {
-                            is KeyboardLayoutState.Chinese,
+                            is KeyboardLayoutState.Chinese -> inkAwareOnKeyPress
                             is KeyboardLayoutState.English -> fullScreenOnKeyPress
                             is KeyboardLayoutState.Number -> numberOnKeyPress
                             is KeyboardLayoutState.CommonSymbol -> commonSymbolOnKeyPress
@@ -2255,7 +2499,13 @@ fun KeyboardView(
                             LocalSuppressCursorMove provides suppressCursorMove,
                             // 符号页收起时主键盘从「返回」那个位置扩开（键缝动效的切换扩散，用户 11-22）。
                             LocalKeyboardCoveredBySymbols provides symbolPageShown,
+                            LocalKeyboardInk provides keyboardInk,
                         ) {
+                            // 辅助码的笔画 + 声调小键盘盖在键区上（AuxCodeController 开了「辅」且用小键盘时）。
+                            val auxPad by remember(candidateState) {
+                                androidx.compose.runtime.derivedStateOf { candidateState.value.auxCodePad }
+                            }
+                            androidx.compose.foundation.layout.Box(Modifier.weight(1f)) {
                             KeyboardLayoutScreen(
                                 keyboardState = keyboardState,
                                 uiState = stableUnderlayState,
@@ -2264,9 +2514,18 @@ fun KeyboardView(
                                 callbacks = if (previewLetterLayout) remember { KeyboardCallbacks(onKeyPress = { _, _ -> }, onCandidateSelect = {}) }
                                     else callbacks,
                                 onKeyPress = currentOnKeyPress,
-                                modifier = Modifier.weight(1f).then(cursorMod),
+                                modifier = Modifier.fillMaxSize().then(cursorMod),
                                 t9Controller = t9Controller,
                             )
+                            if (auxPad && !previewLetterLayout) AuxCodePad(
+                                onKeyPress = { key -> callbacks.onKeyPress(key, false) },
+                                onKeyPressDown = callbacks.onKeyPressDown,
+                                keyBackgroundColor = keyBgColor, keyTextColor = keyTextColor,
+                                specialKeyBackgroundColor = specialKeyBgColor, specialKeyTextColor = specialKeyTextColor,
+                                panelColor = keyboardBgColor,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                            }
                             BottomLiftSpacer(renderedBottomPaddingDp, bottomLiftCursorOn, callbacks.onCursorMove)
                         }
                     }
@@ -2494,31 +2753,27 @@ fun KeyboardView(
             // 按住空格说话时键区右上角浮出的锁按钮（SpaceVoiceLock）：最上面一层，不接触摸、不占布局。
             SpaceVoiceLockLayer(spaceVoiceLock, accentColor, keyBgColor, Modifier.matchParentSize().zIndex(30f))
             }
+            // 横条和快捷按钮共用卡片底部，系统导航区仍由宿主避让。
+            if (state.bottomRowDp > 0) {
+                // 外壳单独一个函数（KeyboardBottomRowHost）：写在这个大 lambda 里会让它在正式包里超过 256 个寄存器（R8 会写错指令，见 proguard-rules.pro）。
+                // 这一排的按钮就地算，不留成整段都活着的局部变量（省寄存器）。
+                KeyboardBottomRowHost(state, inlineEditor, state.bottomButtons.mapNotNull(::quickAction), candidateTextColor, dividerColor, accentColor,
+                    candidateSelectedTextColor, keyBgColor, voiceAmplitudeState, callbacks)
+            }
 
             val configuration = LocalConfiguration.current
             val isLandscapeBottom = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         }
 
-        state.voiceNotice?.let { notice ->
-            Box(Modifier.matchParentSize().then(Modifier.zIndex(21f)), contentAlignment = Alignment.TopCenter) {
-                Text(notice, color = keyTextColor, fontSize = 13.sp, maxLines = 2,
-                    modifier = Modifier.padding(8.dp).background(keyboardBgColor.copy(alpha = 0.95f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp).testTag("voice-notice"))
-            }
-        }
+        // 下面三块盖在键盘上的提示（语音没起来、方案还在加载、正在加载词库）各自是单独的函数：写在这个大 lambda 里
+        // 它在正式包里会超过 256 个寄存器，R8 会写错指令（见 proguard-rules.pro）。
+        state.voiceNotice?.let { notice -> KeyboardVoiceNoticeLayer(notice, keyTextColor, keyboardBgColor, keyboardContext) }
 
-        // 点了还在部署的方案：只在键盘上方一行转圈说在准备，不盖住键盘；好了自动换上（用户 11-23）。
-        state.schemePreparing?.let { name ->
-            Box(Modifier.matchParentSize().then(Modifier.zIndex(21f)), contentAlignment = Alignment.TopCenter) {
-                Row(verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(8.dp).background(keyboardBgColor.copy(alpha = 0.95f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp).testTag("scheme-preparing")) {
-                    androidx.compose.material3.CircularProgressIndicator(Modifier.size(14.dp), color = keyTextColor, strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text("正在准备「$name」，好了自动换上", color = keyTextColor, fontSize = 13.sp, maxLines = 1)
-                }
-            }
-        }
+        // 点了还在部署的方案：这块键盘就是那个方案在加载，和「正在加载词库」同一个样子，好了自动换上。
+        // 不再在别的键盘上方挂一行一直转的提示：翻到数字、符号、手写、语音、英文时不显示；点「先不换」留在原来的键盘
+        state.schemePreparing?.takeIf {
+            schemePreparingShown(underlyingPage, overlayVisible, state.isVoiceMode, state.isHandwritingMode, state.isAsciiMode)
+        }?.let { name -> KeyboardSchemePreparingLayer(name, keyTextColor, keyboardBgColor, callbacks.onCancelSchemePreparing) }
 
         state.rejectedCommitText?.let { rejected ->
             Box(Modifier.matchParentSize().then(Modifier.zIndex(20f))) {
@@ -2527,81 +2782,8 @@ fun KeyboardView(
             }
         }
 
-        // A short startup (the IME service recreated, the engine still resident) must not flash
-        // "正在加载词库" and a progress bar on every keyboard open. The plain panel still covers the
-        // keys at once (input stays gated by InputReadiness); the words and bar follow only when
-        // loading really takes a while, or right away for an error.
-        var deployNoticeVisible by remember { mutableStateOf(false) }
-        LaunchedEffect(state.isDeploying) {
-            deployNoticeVisible = false
-            if (state.isDeploying) {
-                kotlinx.coroutines.delay(DEPLOY_NOTICE_DELAY_MS)
-                deployNoticeVisible = true
-            }
-        }
-        if (state.isDeploying) {
-            val isError = state.deploymentMessage.contains("超时") || state.deploymentMessage.contains("失败")
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight()
-                    // 不透明的键盘底色：玻璃下面板几乎透明，挡不住下面的按键和文字。
-                    .background(keyboardBgColor.copy(alpha = 0.97f))
-                    .testTag("deploy-overlay")
-                    .clickable {},
-                contentAlignment = Alignment.Center
-            ) {
-                if (deployNoticeVisible || isError) Column(
-                    modifier = Modifier.padding(horizontal = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        text = "正在加载词库",
-                        color = keyTextColor,
-                        style = androidx.compose.material3.MaterialTheme.typography.titleMedium
-                    )
-                    if (!isError) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        androidx.compose.material3.LinearProgressIndicator(
-                            modifier = Modifier.width(180.dp).testTag("deploy-progress"),
-                            color = keyTextColor, trackColor = keyTextColor.copy(alpha = 0.18f))
-                        Spacer(modifier = Modifier.height(10.dp))
-                    }
-                    Text(
-                        text = state.deploymentMessage.ifEmpty { "正在初始化..." },
-                        color = keyTextColor.copy(alpha = 0.85f),
-                        textAlign = TextAlign.Center,
-                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
-                    )
-                    if (isError) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "正在自动处理，未就绪前无法输入",
-                            color = keyTextColor.copy(alpha = 0.5f),
-                            style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-                            textAlign = TextAlign.Center
-                        )
-                    } else {
-                        Text(
-                            text = "首次使用或更新后需要一点时间，完成后自动恢复键盘；期间的按键不会补输入",
-                            color = keyTextColor.copy(alpha = 0.7f),
-                            textAlign = TextAlign.Center,
-                            style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TextButton(onClick = { callbacks.onSwitchKeyboard?.invoke() }) {
-                            // 放在按钮里不放外层：KeyboardView 内容 lambda 的寄存器数贴着上限。
-                            SplitGapTouchCover()
-                            Text("切换输入法", color = keyTextColor)
-                        }
-                        TextButton(onClick = { callbacks.onHideKeyboard?.invoke() }) {
-                            Text("收起", color = keyTextColor)
-                        }
-                    }
-                }
-            }
-        }
+        KeyboardDeployOverlay(state.isDeploying, state.deploymentMessage, keyTextColor, keyboardBgColor,
+            callbacks.onSwitchKeyboard, callbacks.onHideKeyboard)
 
         // 长按候选忘掉学习记录：键盘视图内确认覆盖层（同窗口不夺焦点，
         // 避免焦点型弹窗导致 IME 被系统收起）；确认后按来源分发——
@@ -2630,11 +2812,12 @@ fun KeyboardView(
                 modifier = (handwritingOverlaySlot?.let { slot ->
                     Modifier.align(Alignment.BottomCenter).absoluteOffset(x = slot.offsetXDp.dp).width(slot.widthDp.dp)
                         .height((slot.heightDp - candidateBarHeightDp(candidateBarScaleState.floatValue * candidateZoom)).coerceAtLeast(0f).dp)
-                } ?: Modifier.fillMaxSize().belowCandidateBar(aboveCandidateBarPx,
+                } ?: Modifier.fillMaxSize().padding(bottom = state.bottomRowDp.dp).belowCandidateBar(aboveCandidateBarPx,
                     (candidateBarHeightDp(candidateBarScaleState.floatValue * candidateZoom) + state.preeditStripDp).dp))
                     .testTag("keyboard-overlay"),
                 visibility = overlayVisibility,
                 revealState = overlayReveal,
+                gamepadLayer = 2,
             ) {
             // 面板里换页（菜单进剪贴板、表情和符号互换等）新页快速淡入；符号页打开没有揭幕，打开本身也淡入。
             Box(Modifier.fillMaxSize().then(if (state.themeId == com.kingzcheung.xime.ui.theme.TransparentGlassTheme.ID &&
@@ -2731,6 +2914,9 @@ fun KeyboardView(
                     is OverlayRoute.ToolbarCustomize -> ToolbarCustomizeView(
                         toolbarButtons = state.toolbarButtons,
                         menuButtons = state.menuButtons,
+                        // 开着底部按钮栏时多一个「底部按钮栏」区（横屏等显示不出来时也照样能排，竖屏用）。
+                        bottomButtons = state.bottomButtons,
+                        bottomRowEnabled = com.kingzcheung.xime.settings.SettingsPreferences.isBottomRowEnabled(LocalContext.current),
                         // 排列页只列当前键盘工具栏／菜单里真会出现的入口，与菜单一致。
                         isShown = { quickAction(it) != null },
                         pluginButtons = state.toolbarPluginButtons,
@@ -2741,12 +2927,9 @@ fun KeyboardView(
                         onUpdateQuickActions = callbacks.onUpdateQuickActions,
                         onDismiss = { viewModel.closeOverlay() },
                         bottomPaddingDp = renderedBottomPaddingDp,
-                        modifier = panelMaterial.fillMaxWidth().fillMaxHeight().then(if (onPreviewArrangePositioned == null)
-                            Modifier else Modifier.onGloballyPositioned {
-                                val r = it.boundsInWindow()
-                                onPreviewArrangePositioned(android.graphics.Rect(r.left.toInt(), r.top.toInt(),
-                                    kotlin.math.ceil(r.right).toInt(), kotlin.math.ceil(r.bottom).toInt()))
-                            })
+                        modifier = panelMaterial.fillMaxWidth().fillMaxHeight().then(
+                            if (arrangePreview == null || onPreviewArrangePositioned == null) Modifier
+                            else Modifier.onGloballyPositioned { arrangePreview.positioned(it, false, onPreviewArrangePositioned) })
                     )
                     is OverlayRoute.Edit -> {
                         val editAction: (String) -> Unit = { action ->
@@ -2775,24 +2958,25 @@ fun KeyboardView(
                         )
                     }
                     is OverlayRoute.Emoji -> EmojiKeyboardLayout(
+                        onOpenSearch = callbacks.onEmojiSearchOpen?.let { open -> { toolbarFeedback(); open() } },
                         onDeleteFace = callbacks.onDeleteKaomoji,
                         pickedKaomoji = pickedKaomoji,
-                        // 按键音和振动走主键盘同一条路（onKeyPressDown），跟设置里的按键音、振动一致；
-                        // 以前这里只震不响（11-29「有的没有音效、有的没有震动」）。删除键按下就给，同 26 键删除键。
-                        onDeletePress = {
-                            val down = callbacks.onKeyPressDown
-                            if (down != null) down("delete") else onHapticFeedback?.invoke()
-                        },
+                        onAction = { callbacks.onKeyPress(it, false) },
+                        onKeyPressDown = callbacks.onKeyPressDown,
+                        onKeyRelease = callbacks.onKeyRelease,
+                        enterKeyText = state.enterKeyText,
+                        keyBgColor = keyBgColor,
+                        specialKeyBackgroundColor = specialKeyBgColor,
+                        specialKeyTextColor = specialKeyTextColor,
+                        shadowEnabled = kbShadow.enabled,
+                        shadowElevation = kbShadow.elevation.dp,
+                        shadowShapeRadius = kbShadow.shapeRadius.dp,
                         onEmojiSelect = { emoji ->
-                            if (emoji == "delete") {
-                                callbacks.onKeyPress("delete", false)
-                            } else {
                             // 点表情、颜文字同点符号面板的格子：松手出字时给按键音和振动。
                             val down = callbacks.onKeyPressDown
                             if (down != null) down(emoji) else onHapticFeedback?.invoke()
                             // 顔文字和表情插件的成品文本须保留原字符，不受标点全半角影响。
                             (callbacks.onCommitExactText ?: callbacks.onCommitText)?.invoke(emoji)
-                            }
                         },
                         onImageEmojiSelect = callbacks.onCommitImage,
                         onBack = { viewModel.closeOverlay() },
@@ -2813,9 +2997,10 @@ fun KeyboardView(
                             (callbacks.onCommitExactText ?: callbacks.onCommitText)?.invoke(symbol)
                         },
                         onSelect = { symbol ->
-                            // 删除键的清空、撤回同其他键盘（11-05「部分页面的删除键功能缺失」）。
+                            // 删除键的清空、撤回同其他键盘（11-05「部分页面的删除键功能缺失」）；右边一列的空格、右下角回车同 26 键（12-04）。
                             // 按键音和振动已在删除键按下时给（onKeyPressDown），这里不再补一次振动。
-                            if (symbol == "delete" || symbol == "clear_all" || symbol == "undo_clear") {
+                            if (symbol == "delete" || symbol == "clear_all" || symbol == "undo_clear" ||
+                                symbol == "enter" || symbol == "space") {
                                 callbacks.onKeyPress(symbol, false)
                             } else {
                                 callbacks.onCommitText?.invoke(symbol)
@@ -2826,6 +3011,7 @@ fun KeyboardView(
                             callbacks.onCommitTypedBeforeModeChange?.invoke()
                             viewModel.enterPanel(PanelType.NUMBER)
                         },
+                        enterKeyText = state.enterKeyText,
                         shadowEnabled = kbShadow.enabled,
                         shadowElevation = kbShadow.elevation.dp,
                         shadowShapeRadius = kbShadow.shapeRadius.dp,
@@ -3000,7 +3186,7 @@ internal fun ForgetLearningConfirm(word: String, message: String?, modifier: Mod
     if (pinned == null) {
         KeyboardConfirmCard(
             title = "忘掉学习",
-            message = message ?: "忘掉「$word」的学习记录？词库里本来有的词会回到原来的位置，自己打出来的新词会消失。",
+            message = message ?: "删除「$word」的学习记录？内置词将恢复原有排序，自学词将从用户词库中移除。",
             confirmLabel = "忘掉",
             destructive = true,
             tag = "forget-learning-confirm",
@@ -3429,3 +3615,189 @@ private fun keyboardSwipeCursor(onCursorMove: ((Int) -> Unit)?, inputPreferences
 /** 工具栏上这个插件的按钮对应的面板正开着：再点是关，按钮亮着。 */
 internal fun toolPanelOpenFor(visible: Boolean, openPluginId: String, pluginId: String): Boolean =
     visible && openPluginId == pluginId
+
+/** 方案还在准备时，加载遮罩只盖在中文主键盘上；数字、符号、手写、语音、英文和其他面板照常用（用户 11-25）。 */
+internal fun schemePreparingShown(page: KeyboardPage, overlayVisible: Boolean, voiceMode: Boolean,
+    handwritingMode: Boolean, asciiMode: Boolean): Boolean =
+    page is KeyboardPage.Main && (page.type == MainType.FULL || page.type == MainType.STROKE) &&
+        !overlayVisible && !voiceMode && !handwritingMode && !asciiMode
+
+/**
+ * 键盘下方那排按钮的外壳（用户 12-01，默认关）：菜单里直接编辑时这一排变淡、不接触摸，也不当拖放目标。
+ * 从 KeyboardView 的大 lambda 里挪出来的，行为不变；proguard-rules.pro 里钉住不让 R8 内联回去。
+ */
+@Composable
+private fun KeyboardBottomRowHost(
+    state: KeyboardUiState,
+    inlineEditor: InlineQuickActionEditor,
+    bottomQuickActions: List<ToolbarAction>,
+    candidateTextColor: Color,
+    dividerColor: Color,
+    accentColor: Color,
+    candidateSelectedTextColor: Color,
+    keyBgColor: Color,
+    voiceAmplitudeState: State<Float>,
+    callbacks: KeyboardCallbacks,
+) {
+    val editingInline = inlineEditor.active
+    val bottomLayout = QuickActionLayout(state.toolbarButtons, state.menuButtons, state.bottomButtons)
+    // 菜单里直接编辑只管工具栏和菜单：这一排变淡、不接触摸，也不当拖放目标（不把编辑器传进去）。
+    CompositionLocalProvider(LocalInlineQuickActionEditor provides null) {
+        KeyboardBottomButtonRow(
+            actions = bottomQuickActions,
+            visuals = CandidateBarVisuals(
+                backgroundColor = Color.Transparent,
+                textColor = candidateTextColor,
+                dividerColor = dividerColor,
+                accentColor = accentColor,
+                selectedTextColor = candidateSelectedTextColor,
+                isDarkTheme = state.isDarkTheme,
+                preeditBackgroundColor = keyBgColor,
+            ),
+            voiceAmplitude = voiceAmplitudeState.value,
+            voiceState = state.voiceRecognitionState,
+            // 长按两秒拖动换位后保存；这个键盘上没显示的（别的键盘专用、语音关着时的麦克风）按原位置放回。
+            onCursorMove = if (LocalKeyboardInputPreferences.current.bottomLiftCursor) callbacks.onCursorMove else null,
+            onReorder = if (editingInline) null else callbacks.onUpdateQuickActions?.let { save ->
+                { ids: List<String> ->
+                    save(QuickActionLayout.restoreHidden(
+                        QuickActionLayout(bottomLayout.toolbar, bottomLayout.menu, ids), bottomLayout,
+                        bottomLayout.bottom.toSet() - ids.toSet()))
+                }
+            },
+            modifier = Modifier.fillMaxWidth().height(state.bottomRowDp.dp)
+                .graphicsLayer { alpha = if (editingInline) .38f else 1f }
+                .then(if (editingInline) Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent(androidx.compose.ui.input.pointer.PointerEventPass.Initial)
+                                .changes.forEach { it.consume() }
+                        }
+                    }
+                } else Modifier),
+        )
+    }
+}
+
+/** 语音没起来时盖在键盘顶上的一行提示；原因是模型没下载或坏了时点它直接打开 设置 → 语音转文本（11-25 用户）。 */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.KeyboardVoiceNoticeLayer(
+    notice: String, keyTextColor: Color, keyboardBgColor: Color, keyboardContext: android.content.Context,
+) {
+    val opensSettings = com.kingzcheung.xime.speech.SpeechStartProblems.opensSettings(notice)
+    Box(Modifier.matchParentSize().then(Modifier.zIndex(21f)), contentAlignment = Alignment.TopCenter) {
+        Text(notice, color = keyTextColor, fontSize = 13.sp, maxLines = 3,
+            modifier = Modifier.padding(8.dp).background(keyboardBgColor.copy(alpha = 0.95f), RoundedCornerShape(8.dp))
+                .then(if (opensSettings) Modifier.clickable {
+                    keyboardContext.startActivity(com.kingzcheung.xime.service.settingsActivityIntent(keyboardContext,
+                        com.kingzcheung.xime.ui.settings.SettingsRoutes.SpeechToText))
+                } else Modifier)
+                .padding(horizontal = 12.dp, vertical = 6.dp).testTag("voice-notice"),
+            textDecoration = if (opensSettings) androidx.compose.ui.text.style.TextDecoration.Underline else null)
+    }
+}
+
+/** 点了还在部署的方案：这块键盘就是那个方案在加载，和「正在加载词库」同一个样子，好了自动换上。 */
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.KeyboardSchemePreparingLayer(
+    name: String, keyTextColor: Color, keyboardBgColor: Color, onCancel: (() -> Unit)?,
+) {
+    SplitGapTouchCover()
+    Box(Modifier.matchParentSize().zIndex(21f).background(keyboardBgColor.copy(alpha = 0.97f))
+        .testTag("scheme-preparing").clickable {}, contentAlignment = Alignment.Center) {
+        Column(Modifier.padding(horizontal = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+            Text("正在加载「$name」", color = keyTextColor, style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(10.dp))
+            androidx.compose.material3.LinearProgressIndicator(Modifier.width(180.dp),
+                color = keyTextColor, trackColor = keyTextColor.copy(alpha = 0.18f))
+            Spacer(Modifier.height(10.dp))
+            Text("准备完成后自动切换", color = keyTextColor.copy(alpha = 0.85f),
+                style = androidx.compose.material3.MaterialTheme.typography.bodyMedium)
+            if (onCancel != null) TextButton(onClick = { onCancel() }) {
+                Text("先不换", color = keyTextColor)
+            }
+        }
+    }
+}
+
+/**
+ * 「正在加载词库」盖板。A short startup (the IME service recreated, the engine still resident) must not flash
+ * "正在加载词库" and a progress bar on every keyboard open. The plain panel still covers the keys at once (input
+ * stays gated by InputReadiness); the words and bar follow only when loading really takes a while, or right away
+ * for an error.
+ */
+@Composable
+private fun KeyboardDeployOverlay(
+    isDeploying: Boolean, deploymentMessage: String, keyTextColor: Color, keyboardBgColor: Color,
+    onSwitchKeyboard: (() -> Unit)?, onHideKeyboard: (() -> Unit)?,
+) {
+    var deployNoticeVisible by remember { mutableStateOf(false) }
+    LaunchedEffect(isDeploying) {
+        deployNoticeVisible = false
+        if (isDeploying) {
+            kotlinx.coroutines.delay(DEPLOY_NOTICE_DELAY_MS)
+            deployNoticeVisible = true
+        }
+    }
+    if (!isDeploying) return
+    SplitGapTouchCover()
+    val isError = deploymentMessage.contains("超时") || deploymentMessage.contains("失败")
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight()
+            // 不透明的键盘底色：玻璃下面板几乎透明，挡不住下面的按键和文字。
+            .background(keyboardBgColor.copy(alpha = 0.97f))
+            .testTag("deploy-overlay")
+            .clickable {},
+        contentAlignment = Alignment.Center
+    ) {
+        if (deployNoticeVisible || isError) Column(
+            modifier = Modifier.padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "正在加载词库",
+                color = keyTextColor,
+                style = androidx.compose.material3.MaterialTheme.typography.titleMedium
+            )
+            if (!isError) {
+                Spacer(modifier = Modifier.height(10.dp))
+                androidx.compose.material3.LinearProgressIndicator(
+                    modifier = Modifier.width(180.dp).testTag("deploy-progress"),
+                    color = keyTextColor, trackColor = keyTextColor.copy(alpha = 0.18f))
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+            Text(
+                text = deploymentMessage.ifEmpty { "正在初始化..." },
+                color = keyTextColor.copy(alpha = 0.85f),
+                textAlign = TextAlign.Center,
+                style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
+            )
+            if (isError) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "正在自动处理，未就绪前无法输入",
+                    color = keyTextColor.copy(alpha = 0.5f),
+                    style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center
+                )
+            } else {
+                Text(
+                    text = "首次使用或更新后需要一点时间，完成后自动恢复键盘；期间的按键不会补输入",
+                    color = keyTextColor.copy(alpha = 0.7f),
+                    textAlign = TextAlign.Center,
+                    style = androidx.compose.material3.MaterialTheme.typography.bodyMedium
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TextButton(onClick = { onSwitchKeyboard?.invoke() }) {
+                    Text("切换输入法", color = keyTextColor)
+                }
+                TextButton(onClick = { onHideKeyboard?.invoke() }) {
+                    Text("收起", color = keyTextColor)
+                }
+            }
+        }
+    }
+}

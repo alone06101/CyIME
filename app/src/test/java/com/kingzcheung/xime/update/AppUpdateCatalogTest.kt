@@ -41,6 +41,39 @@ class AppUpdateCatalogTest {
     }
 
     @Test
+    fun otherEditionIsOfferedForTheSameAbi() {
+        // 1.15.109 的真实资产：轻量 arm64、32 位、完整 arm64。
+        val list = "[" + release("1.15.109", asset("CyIME-1.15.109-arm64-v8a.apk", 78303167),
+            asset("CyIME-1.15.109-armeabi-v7a.apk", 75404995), asset("CyIME-1.15.109-full-arm64-v8a.apk", 520304978)) + "]"
+        val full = AppUpdateCatalog.latest(list, full = true, abis = listOf("arm64-v8a", "armeabi-v7a", "armeabi"))!!
+        assertEquals("CyIME-1.15.109-full-arm64-v8a.apk", full.asset!!.name)
+        assertEquals("CyIME-1.15.109-arm64-v8a.apk", full.otherEdition!!.name)
+        assertTrue(AppUpdateCatalog.isFullEdition(full.asset!!))
+        assertFalse(AppUpdateCatalog.isFullEdition(full.otherEdition!!))
+        val switched = full.switchEdition()
+        assertEquals("CyIME-1.15.109-arm64-v8a.apk", switched.asset!!.name)
+        assertEquals(78303167L, switched.asset!!.sizeBytes)
+        assertEquals(full, switched.switchEdition())
+
+        val lite = AppUpdateCatalog.latest(list, full = false, abis = listOf("arm64-v8a", "armeabi-v7a", "armeabi"))!!
+        assertEquals("CyIME-1.15.109-arm64-v8a.apk", lite.asset!!.name)
+        assertEquals("CyIME-1.15.109-full-arm64-v8a.apk", lite.otherEdition!!.name)
+
+        // 32 位设备：只有轻量 32 位包，没有另一种可换。
+        val armv7 = AppUpdateCatalog.latest(list, full = false, abis = listOf("armeabi-v7a", "armeabi"))!!
+        assertEquals("CyIME-1.15.109-armeabi-v7a.apk", armv7.asset!!.name)
+        assertNull(armv7.otherEdition)
+    }
+
+    @Test
+    fun otherEditionGetsTheMirrorToo() {
+        val list = "[" + release("1.15.109", asset("CyIME-1.15.109-arm64-v8a.apk"), asset("CyIME-1.15.109-full-arm64-v8a.apk")) + "]"
+        val release = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(list, true, listOf("arm64-v8a"))!!, false)
+        assertEquals(listOf(AppUpdateCatalog.modelscopeAssetUrl("1.15.109", "CyIME-1.15.109-arm64-v8a.apk")),
+            release.otherEdition!!.mirrors)
+    }
+
+    @Test
     fun noMatchingAbiLeavesOnlyThePage() {
         val latest = AppUpdateCatalog.latest(releases, full = false, abis = listOf("x86_64"))!!
         assertEquals("1.14.156", latest.version)
@@ -112,19 +145,18 @@ class AppUpdateCatalogTest {
     @Test
     fun eachSourceFallsBackToTheOther() {
         val fromModelScope = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(modelscope, false, listOf("arm64-v8a"))!!, true)
-        assertEquals(listOf(AppUpdateCatalog.githubAssetUrl("1.15.47", "CyIME-1.15.47-arm64-v8a.apk")),
+        assertEquals(listOf("https://github.com/Cyletix/CyIME/releases/download/1.15.47/CyIME-1.15.47-arm64-v8a.apk"),
             fromModelScope.asset!!.mirrors)
         val fromGitHub = AppUpdateCatalog.withMirror(AppUpdateCatalog.latest(releases, false, listOf("arm64-v8a"))!!, false)
-        // fork：本仓库的包不再补魔搭镜像（那边只有上游官方签名，装了会失败）。
-        assertEquals(emptyList<String>(), fromGitHub.asset!!.mirrors)
+        assertEquals(listOf(AppUpdateCatalog.modelscopeAssetUrl("1.14.156", "CyIME-1.14.156-arm64-v8a.apk")),
+            fromGitHub.asset!!.mirrors)
         val pageOnly = AppUpdateCatalog.latest(releases, false, listOf("x86_64"))!!
         assertEquals(pageOnly, AppUpdateCatalog.withMirror(pageOnly, false))
     }
 
-    // fork：国内也不再指到上游魔搭（那边发的是官方签名包，装了覆盖不上），一律回本仓库发布页
     @Test
-    fun forkAlwaysOpensOwnReleasesPage() {
-        assertEquals(AppUpdateCatalog.RELEASES_PAGE, AppUpdateCatalog.releasesPage(domestic = true))
+    fun domesticUsersOpenModelScope() {
+        assertEquals(AppUpdateCatalog.MODELSCOPE_PAGE, AppUpdateCatalog.releasesPage(domestic = true))
         assertEquals(AppUpdateCatalog.RELEASES_PAGE, AppUpdateCatalog.releasesPage(domestic = false))
     }
 
@@ -139,32 +171,54 @@ class AppUpdateCatalogTest {
         assertFalse(AppUpdateCatalog.isStoreInstaller("com.android.shell"))
     }
 
-    // fork：tag 带 -fork.N，资产名带 fork-，两个都要认
+    private fun noted(tag: String, body: String?, vararg assets: String, prerelease: Boolean = false) =
+        """{"tag_name":"$tag","draft":false,"prerelease":$prerelease,"html_url":"https://github.com/Cyletix/CyIME/releases/tag/$tag",""" +
+            (body?.let { "\"body\":${kotlinx.serialization.json.JsonPrimitive(it)}," } ?: "") +
+            """"assets":[${assets.joinToString(",")}]}"""
+
+    // 1.15.103 has no note, 1.15.104 is a prerelease, the Windows release has its own note.
+    private val notedReleases = "[" + listOf(
+        noted("1.15.104", "# CyIME 1.15.104\n\n- pre", asset("CyIME-1.15.104-arm64-v8a.apk"), prerelease = true),
+        noted("windows-2026.11.19", "Windows note"),
+        noted("1.15.102", "# CyIME 1.15.102\r\n\r\n- **九键**。修好了。\r\n", asset("CyIME-1.15.102-arm64-v8a.apk")),
+        noted("1.15.103", null, asset("CyIME-1.15.103-arm64-v8a.apk")),
+        noted("1.15.101", "# CyIME 1.15.101\n\n- current", asset("CyIME-1.15.101-arm64-v8a.apk")),
+        noted("1.15.100", "# CyIME 1.15.100\n\n- older", asset("CyIME-1.15.100-arm64-v8a.apk")),
+    ).joinToString(",") + "]"
+
     @Test
-    fun parsesForkTagAndForkAsset() {
-        val forkReleases = "[" + release(
-            "v1.15.110-fork.2",
-            asset("CyIME-fork-1.15.110-arm64-v8a.apk"),
-            asset("CyIME-fork-1.15.110-universal.apk"),
-        ) + "]"
-        val latest = AppUpdateCatalog.latest(forkReleases, full = false, abis = listOf("arm64-v8a"))!!
-        assertEquals("1.15.110.2", latest.version)
-        assertEquals("CyIME-fork-1.15.110-arm64-v8a.apk", latest.asset!!.name)
+    fun notesCoverEverySkippedVersionNewestFirst() {
+        val latest = AppUpdateCatalog.latest(notedReleases, false, listOf("arm64-v8a"), current = "1.15.100")!!
+        assertEquals("1.15.103", latest.version)
+        // 1.15.103 has no body; 1.15.104 is a prerelease; 1.15.100 is the installed one.
+        assertEquals(listOf("1.15.102", "1.15.101"), latest.notes.map { it.version })
+        assertTrue(latest.notes.first().markdown.startsWith("# CyIME 1.15.102"))
     }
 
-    // fork 序号参与比较：同一上游版本重打包也要能提示
     @Test
-    fun forkNumberMakesSameUpstreamVersionNewer() {
-        assertTrue(AppUpdateCatalog.isNewer("1.15.110.2", "1.15.110.1"))
-        assertTrue(AppUpdateCatalog.isNewer("1.15.110.1", "1.15.110"))
-        assertFalse(AppUpdateCatalog.isNewer("1.15.110.1", "1.15.110.1"))
-        assertFalse(AppUpdateCatalog.isNewer("1.15.110", "1.15.110.1"))
+    fun notesStopAtTheInstalledVersion() {
+        val latest = AppUpdateCatalog.latest(notedReleases, false, listOf("arm64-v8a"), current = "1.15.102")!!
+        assertTrue(latest.notes.isEmpty())
+        assertEquals("1.15.103", latest.version)
     }
 
-    // 旧命名（不带 fork-）仍然要认，历史 Release 还在
     @Test
-    fun stillParsesUpstreamStyleAssetName() {
-        val latest = AppUpdateCatalog.latest(releases, full = false, abis = listOf("armeabi-v7a"))!!
+    fun manifestWithoutBodiesGivesNoNotes() {
+        val latest = AppUpdateCatalog.latest(releases, false, listOf("arm64-v8a"), current = "1.14.0")!!
         assertEquals("1.14.156", latest.version)
+        assertTrue(latest.notes.isEmpty())
+    }
+
+    @Test
+    fun noteEntriesWithoutApksDoNotChangeTheOfferedRelease() {
+        // The ModelScope manifest carries earlier versions' notes as entries without APKs.
+        val manifest = "[" + listOf(
+            noted("1.15.102", "# CyIME 1.15.102\n\n- new", asset("CyIME-1.15.102-arm64-v8a.apk")),
+            noted("1.15.101", "# CyIME 1.15.101\n\n- mid"),
+        ).joinToString(",") + "]"
+        val latest = AppUpdateCatalog.latest(manifest, false, listOf("arm64-v8a"), current = "1.15.100")!!
+        assertEquals("CyIME-1.15.102-arm64-v8a.apk", latest.asset!!.name)
+        assertEquals(listOf("1.15.102", "1.15.101"), latest.notes.map { it.version })
+        assertEquals("1.15.102", AppUpdateCatalog.latest(manifest, false, listOf("arm64-v8a"))!!.version)
     }
 }

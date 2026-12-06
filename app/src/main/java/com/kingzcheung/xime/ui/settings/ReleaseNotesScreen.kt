@@ -98,7 +98,7 @@ fun ReleaseNotesContent(onBack: () -> Unit) {
             }
             if (list.none { it.version == current }) {
                 SettingsSection(title = "CyIME $current") {
-                    SettingsListRow("这一版的说明没有带在安装包里", "点这里打开发布页查看",
+                    SettingsListRow("这一版的说明没有带在安装包里", "前往发布页查看",
                         Modifier.clickable { uriHandler.openUri(releasesPage) }) { OpenIcon() }
                 }
             }
@@ -124,7 +124,7 @@ private fun OpenIcon() {
 }
 
 @Composable
-private fun ReleaseNoteCard(note: ReleaseNote, current: String, initiallyExpanded: Boolean) {
+internal fun ReleaseNoteCard(note: ReleaseNote, current: String, initiallyExpanded: Boolean) {
     var expanded by remember(note.version) { mutableStateOf(initiallyExpanded) }
     val blocks = remember(note.markdown) { ReleaseNoteMarkdown.withoutTitle(ReleaseNoteMarkdown.blocks(note.markdown)) }
     val newer = AppUpdateCatalog.isNewer(note.version, current)

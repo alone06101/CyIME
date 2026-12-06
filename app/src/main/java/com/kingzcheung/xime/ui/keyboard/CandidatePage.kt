@@ -1,5 +1,6 @@
 package com.kingzcheung.xime.ui.keyboard
 
+import com.kingzcheung.xime.ui.common.secondaryClick
 import com.kingzcheung.xime.ui.theme.KeyShapes
 import com.kingzcheung.xime.ui.theme.VisualStyles
 import com.kingzcheung.xime.ui.theme.visualMaterial
@@ -42,7 +43,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Modifier
@@ -74,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import com.kingzcheung.xime.rime.RimeCandidate
 import com.kingzcheung.xime.service.ExpandedCandidatePager
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -97,6 +101,10 @@ data class CandidatePageState(
     val candidates: List<CandidateEntry> = emptyList(),
     val engineRevision: Long = 0L,
     val associationCandidates: List<String> = emptyList(),
+    val strokeInputActive: Boolean = false,
+    val onStroke: ((Char) -> Unit)? = null,
+    val onStrokeDrawing: ((Boolean) -> Unit)? = null,
+    val onStrokeInk: ((androidx.compose.ui.geometry.Offset?) -> Unit)? = null,
     val backgroundColor: Color,
     val textColor: Color,
     val keyBackgroundColor: Color = Color.Unspecified,
@@ -118,6 +126,8 @@ data class CandidatePageState(
     val matchT9Geometry: Boolean = false,
     val qwertyGeometry: CandidateQwertyGeometry? = null,
     val floating: Boolean = false,
+    /** 过滤前的引擎偏移，笔画过滤后可见行数不变时也能区分两批。 */
+    val singleCharacterSourceSize: Int = 0,
     /** 连续两个相同声母也要在切换音节时将左栏滚回首项。 */
     val railSyllableStart: Int? = null,
 )
@@ -141,6 +151,7 @@ data class CandidatePageCallbacks(
     val onRailPinyinSelect: ((Int) -> Unit)? = null,
     val onCommitText: ((String) -> Unit)? = null,
     val onDelete: (() -> Unit)? = null,
+    val onClearStrokeFilter: (() -> Unit)? = null,
     val onClear: (() -> Unit)? = null,
     val onEnter: (() -> Unit)? = null,
     val onKeyPressDown: ((String) -> Unit)? = null,
@@ -149,7 +160,16 @@ data class CandidatePageCallbacks(
     val onUndoClear: (() -> Unit)? = null,
     /** 在候选区左右划过门槛：收回展开页，回到键盘（用户 11-20，右边不再有收回按钮）。 */
     val onCollapse: (() -> Unit)? = null,
+    val onMoreSingleCharacters: (() -> Unit)? = null,
 )
+
+/** One horizontal gesture clears the filter once and never deletes underlying input. */
+internal fun strokeFilterDeleteDrag(clear: () -> Unit): DeleteDragSession {
+    var cleared = false
+    return DeleteDragSession(move = { distance ->
+        if (!cleared && distance != 0) { cleared = true; clear() }
+    }, finish = {})
+}
 
 /** 左栏快捷符号（对齐主流输入法候选展开页的符号栏）。 */
 private val QUICK_SYMBOLS = listOf("？", "！", "……", "~")
@@ -279,8 +299,11 @@ private fun CandidatePageContent(
                 // 连体键——首尾圆角、中间直角，对齐数字键盘左栏）+ 候选/单字切换（下）。
                 // 条目 ≤4 均分填满；>4 最多显示 4 条、LazyColumn 滚动（对齐九键左栏）──
                 if (matchKeyboard) {
-                    SizedExpandedLeftRail(state, callbacks, railItems, keyBg,
-                        Modifier.width(leftWidth).fillMaxHeight().testTag("candidate-left-rail"))
+                    // 九键同音换字时没有可切换的拼音、符号或单字筛选，候选区用满左侧空位。
+                    if (!t9 || railItems.isNotEmpty() || callbacks.onToggleSingleCharFilter != null) {
+                        SizedExpandedLeftRail(state, callbacks, railItems, keyBg,
+                            Modifier.width(leftWidth).fillMaxHeight().testTag("candidate-left-rail"))
+                    }
                 } else {
                 Column(
                     modifier = Modifier.fillMaxHeight()
@@ -390,11 +413,26 @@ private fun CandidatePageContent(
                         ExpandedCandidatePager.flowRows(all.indices.toList(), all, rowWidthUnits)
                             .map { row -> row.map { state.candidates[it] } }
                     }
+                    if (state.singleCharFilter && callbacks.onMoreSingleCharacters != null) {
+                        val requestMore by rememberUpdatedState(callbacks.onMoreSingleCharacters)
+                        // 一批候选只请求一次；只在显示「单字」时观察滚动，平时不预取。
+                        LaunchedEffect(state.engineRevision, state.singleCharacterSourceSize, candidateRows.size) {
+                            snapshotFlow {
+                                val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                ExpandedCandidatePager.needsMoreSingleCharacters(candidateRows.size, last)
+                            }.first { it }
+                            requestMore()
+                        }
+                    }
                     LazyColumn(
                         modifier = Modifier.fillMaxSize()
+                            .candidateStrokeGesture(state.strokeInputActive, { state.onStroke?.invoke(it) },
+                                { state.onStrokeDrawing?.invoke(it) }, { state.onStrokeInk?.invoke(it) })
                             .onSizeChanged { viewportHeightPx = it.height }
+                            .gamepadScrollRegion(listState, horizontal = false)
                             .testTag("expanded-candidates"),
                         state = listState,
+                        userScrollEnabled = !state.strokeInputActive,
                         flingBehavior = rememberCandidateFlingBehavior(),
                         contentPadding = PaddingValues(vertical = 6.dp)
                     ) {
@@ -481,21 +519,25 @@ private fun CandidatePageContent(
                         LocalKeyboardKeyVisualMetrics provides if (matchKeyboard) LocalKeyboardKeyVisualMetrics.current else KeyVisualMetrics.Unspecified,
                         LocalKeyboardKeyContentScale provides if (matchKeyboard) LocalKeyboardKeyContentScale.current else 1f,
                     ) {
+                        val parentDeleteDrag = LocalDeleteDrag.current
+                        val clearStrokes = callbacks.onClearStrokeFilter
+                        val deleteDrag = if (clearStrokes != null) ({ strokeFilterDeleteDrag(clearStrokes) }) else parentDeleteDrag
+                        CompositionLocalProvider(LocalDeleteDrag provides deleteDrag) {
                         SwipeableIconKeyButton(
                             icon = rememberVectorPainter(Icons.AutoMirrored.Filled.Backspace),
                             onClick = { callbacks.onDelete?.invoke() },
                             onLongClick = callbacks.onDelete,
                             onPress = { callbacks.onKeyPressDown?.invoke("delete") },
                             onRelease = { callbacks.onKeyRelease?.invoke("delete") },
-                            onSwipe = callbacks.onClearComposition,
-                            onSwipeUp = callbacks.onClear,
-                            onSwipeDown = callbacks.onUndoClear,
+                            onSwipe = clearStrokes ?: callbacks.onClearComposition,
+                            onSwipeUp = clearStrokes ?: callbacks.onClear,
+                            onSwipeDown = clearStrokes ?: callbacks.onUndoClear,
                             distanceDelete = true,
                             followSymbolSwipeDirection = true,
                             upFeedback = KeyFlickFeedback.DELETE,
-                            swipeUpLabel = "清空",
-                            downFeedback = KeyFlickFeedback.UNDO,
-                            swipeDownLabel = "撤回",
+                            swipeUpLabel = if (clearStrokes != null) "清除笔画" else "清空",
+                            downFeedback = if (clearStrokes != null) KeyFlickFeedback.DELETE else KeyFlickFeedback.UNDO,
+                            swipeDownLabel = if (clearStrokes != null) "清除笔画" else "撤回",
                             backgroundColor = LocalFunctionKeyColors.current?.background ?: keyBg,
                             iconColor = LocalFunctionKeyColors.current?.foreground ?: state.textColor,
                             modifier = railKeyModifier.then(if (deleteWidth != null) Modifier.width(deleteWidth)
@@ -505,6 +547,7 @@ private fun CandidatePageContent(
                             shadowEnabled = false,
                             visualPadding = if (matchKeyboard) null else PaddingValues(0.dp),
                         )
+                        }
                         CandidatePagingButton(
                             onClick = { onHapticFeedback?.invoke(); scrollPage(-1) },
                             enabled = listState.canScrollBackward,
@@ -580,12 +623,16 @@ private fun CandidatePageItem(
     }
 
     val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
+    val keyDown by interactionSource.collectIsPressedAsState()
+    val isPressed = LocalKeyboardInputPreferences.current.keyHighlightEnabled && keyDown
+    val currentLongClick by rememberUpdatedState(onLongClick)
 
     Box(
-        modifier = modifier
+        modifier = modifier.then(gamepadTarget(GamepadTargetKind.CANDIDATE))
             .clip(RoundedCornerShape(6.dp))
             .background(if (isPressed) textColor.copy(alpha = 0.12f) else Color.Transparent)
+            // 鼠标右键 = 长按，见 secondaryClick。
+            .then(if (onLongClick != null) Modifier.secondaryClick { currentLongClick?.invoke() } else Modifier)
             .tolerantClick(
                 showRipple = false,
                 interactionSource = interactionSource,
@@ -786,11 +833,12 @@ private fun CandidateRailSymbolKey(
         bottomEnd = if (isLast) cornerRadius else 0.dp
     )
     val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
+    val keyDown by interactionSource.collectIsPressedAsState()
+    val isPressed = LocalKeyboardInputPreferences.current.keyHighlightEnabled && keyDown
     val pillColor = if (accentColor == Color.Unspecified) textColor else accentColor
 
     Box(
-        modifier = modifier
+        modifier = modifier.then(gamepadTarget(GamepadTargetKind.RAIL))
             .fillMaxWidth()
             .semantics(mergeDescendants = true) {
                 role = Role.Button
@@ -813,6 +861,7 @@ private fun CandidateRailSymbolKey(
         BoxWithConstraints(contentAlignment = Alignment.Center) {
             val meaning = if (approximate) Modifier.semantics { contentDescription = "相近读音 $text" } else Modifier
             val railWidth = maxWidth
+            val railHeight = maxHeight
             if (isSelected) {
                 Box(
                     modifier = meaning
@@ -821,12 +870,12 @@ private fun CandidateRailSymbolKey(
                         .padding(horizontal = 3.dp, vertical = 1.dp)
                 ) {
                     FittedRailText(text, pillColor, 13.sp, FontWeight.Medium, approximate,
-                        if (isPinyin) railWidth - 12.dp else null, fitTo = fitTo)
+                        if (isPinyin) railWidth - 12.dp else null, fitTo = fitTo, slotHeight = railHeight)
                 }
             } else {
                 FittedRailText(text, if (approximate) approximateRailColor(textColor) else textColor,
                     if (isPinyin) 13.sp else 16.sp, FontWeight.Normal, approximate,
-                    if (isPinyin) railWidth - 12.dp else null, meaning, fitTo = fitTo)
+                    if (isPinyin) railWidth - 12.dp else null, meaning, fitTo = fitTo, slotHeight = railHeight)
             }
         }
     }
@@ -846,9 +895,10 @@ private fun RailKey(
     content: @Composable BoxScope.() -> Unit
 ) {
     val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
+    val keyDown by interactionSource.collectIsPressedAsState()
+    val isPressed = LocalKeyboardInputPreferences.current.keyHighlightEnabled && keyDown
     Box(
-        modifier = modifier
+        modifier = modifier.then(gamepadTarget(GamepadTargetKind.KEY))
             .fillMaxWidth()
             .semantics(mergeDescendants = true) {
                 role = Role.Button

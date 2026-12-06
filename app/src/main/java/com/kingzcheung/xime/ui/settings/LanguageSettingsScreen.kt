@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.twotone.ViewModule
+import androidx.compose.material.icons.twotone.FilterAlt
 import androidx.compose.material.icons.twotone.Inventory
 import androidx.compose.material.icons.twotone.Translate
 import androidx.compose.material.icons.twotone.Abc
@@ -39,6 +40,7 @@ import kotlinx.coroutines.withContext
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDoublePinyin: () -> Unit = {},
+    onOpenAuxCode: () -> Unit = {},
     onOpenChineseInput: () -> Unit = {}, onOpenEnglishInput: () -> Unit = {}, onImportSchema: () -> Unit = {},
     onBack: () -> Unit) {
     val context = LocalContext.current
@@ -50,12 +52,6 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
     // 没开的西、德、法、意、俄、韩语默认收在「更多语言」里（用户 11-08：一般人用不着这么多）。
     var moreLanguagesOpen by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
-    var wanxiangRelease by remember { mutableStateOf<com.kingzcheung.xime.settings.WanxiangUpdate.Release?>(null) }
-    var wanxiangChecking by remember { mutableStateOf(false) }
-    var wanxiangUpdating by remember { mutableStateOf(false) }
-    var wanxiangProgress by remember { mutableStateOf(0L to 0L) }
-    var wanxiangInstalling by remember { mutableStateOf(false) }
-    var wanxiangJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     val profilesModel: com.kingzcheung.xime.viewmodel.SchemaSettingsViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     val profilesState by profilesModel.uiState.collectAsState()
     var remembered by remember { mutableStateOf(InputModes.rememberedModes(context)) }
@@ -189,7 +185,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
                                         }
                                     }
                                     message = "已打开：${language.displayName} · ${entry.selectionLabel}，" +
-                                        if (active) "几秒后键盘自动换上" else "下次切换到该语言时使用"
+                                        if (active) "预计几秒后生效" else "下次切换到该语言时使用"
                                 } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                                 catch (error: Exception) { message = error.message ?: "打开方案失败，请稍后再试" }
                                 finally { saving = false }
@@ -212,16 +208,8 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
                         "启用、停用和排序输入方案", onClick = onOpenSchemaResources, showArrow = true)
                     SettingsItem(Icons.TwoTone.ViewModule, "双拼方案",
                         "选择双拼方案，或自建方案", onClick = onOpenDoublePinyin, showArrow = true)
-                    SettingsItem(Icons.TwoTone.Download, "检查万象拼音更新",
-                        if (wanxiangChecking) "正在检查…" else "从 GitHub 拉取万象拼音最新版", onClick = {
-                            wanxiangChecking = true
-                            scope.launch {
-                                val release = com.kingzcheung.xime.settings.WanxiangUpdate.checkUpdate(context)
-                                wanxiangChecking = false
-                                if (release == null) message = "检查万象拼音更新失败，请稍后重试"
-                                else wanxiangRelease = release
-                            }
-                        }, showArrow = true)
+                    SettingsItem(Icons.TwoTone.FilterAlt, "辅助码",
+                        "打完拼音再补声调、笔画或形码筛字，整句也能用", onClick = onOpenAuxCode, showArrow = true)
                 }
             }
             // 没写语言的导入方案（声笔等，GitHub #86）：在这里选一次语言，字母布局、语音、手写跟着走。
@@ -244,7 +232,7 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
                         profilesModel.setSchemaLanguage(target.schemaId, language) {
                             languages = LanguagePreferences.enabled(context)
                             orderedLanguages = InputModes.languageOrder(context)
-                            message = if (language == null) "已改回未标注语言" else "已设为${language.displayName}，切到这个方案时生效"
+                            message = if (language == null) "已改回未标注语言" else "已设置为${language.displayName}，下次切换到此方案时生效"
                         }
                     }, onDismiss = { picking = null })
                 }
@@ -264,71 +252,6 @@ fun LanguageSettingsContent(onOpenSchemaResources: () -> Unit = {}, onOpenDouble
             }
             item { if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             item { Spacer(Modifier.height(16.dp)) }
-        }
-
-        wanxiangRelease?.let { release ->
-            val installed = com.kingzcheung.xime.settings.WanxiangUpdate.installedVersion(context)
-            val hasUpdate = com.kingzcheung.xime.settings.WanxiangUpdate.isNewer(release.version, installed)
-            AlertDialog(
-                onDismissRequest = { if (!wanxiangUpdating) wanxiangRelease = null },
-                title = { Text("万象拼音更新") },
-                text = {
-                    if (wanxiangUpdating) {
-                        val (done, total) = wanxiangProgress
-                        val progressText = if (wanxiangInstalling) {
-                            "正在安装并部署…"
-                        } else {
-                            val doneMb = done / (1024 * 1024)
-                            val totalMb = total / (1024 * 1024)
-                            val percent = if (total > 0) (done * 100 / total).toInt() else 0
-                            "正在下载：$percent%" + if (total > 0) "（$doneMb / $totalMb MB）" else ""
-                        }
-                        Text(progressText)
-                    } else {
-                        Text(
-                            "当前安装：${installed ?: "未知"}\n最新版本：${release.version}" +
-                                if (hasUpdate) "（有更新）" else "（已是最新）" +
-                                (if (release.hasDigest) "" else "\n\n注：本次 release 没提供 sha256，下载后无法校验完整性。") +
-                                "\n\n语法模型（wanxiang-lts-zh-hans.gram）已被词组模型取代，无需更新。"
-                        )
-                    }
-                },
-                confirmButton = {
-                    if (!wanxiangUpdating) {
-                        TextButton(onClick = {
-                            wanxiangUpdating = true
-                            wanxiangInstalling = false
-                            wanxiangProgress = 0L to 0L
-                            wanxiangJob = scope.launch {
-                                val ok = com.kingzcheung.xime.settings.WanxiangUpdate.update(
-                                    context, release,
-                                    onDownloadProgress = { done, total -> wanxiangProgress = done to total },
-                                    onInstalling = { wanxiangInstalling = true },
-                                )
-                                wanxiangUpdating = false
-                                wanxiangJob = null
-                                wanxiangRelease = null
-                                message = if (ok) "万象拼音已更新到 ${release.version}" else "万象拼音更新失败，已还原旧版本"
-                            }
-                        }) { Text(if (hasUpdate) "更新" else "重新下载") }
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = {
-                        if (wanxiangUpdating) {
-                            // 下载/安装中给个出路：取消协程，不再把人困在弹窗里
-                            wanxiangJob?.cancel()
-                            wanxiangJob = null
-                            wanxiangUpdating = false
-                            wanxiangInstalling = false
-                            wanxiangRelease = null
-                            message = "已取消万象拼音更新"
-                        } else {
-                            wanxiangRelease = null
-                        }
-                    }) { Text(if (wanxiangUpdating) "取消" else "关闭") }
-                }
-            )
         }
     }
 }

@@ -27,6 +27,30 @@ class SpellingPatchesTest {
         return list.items.map { (it as YamlScalar).content }
     }
 
+    @Test fun particleShortcutsUseActualDoublePinyinSpansAndRespectAbbreviationSwitch() {
+        val source = java.io.File("src/main/assets/rime_chinese/cyime_particle_shortcuts.yaml").readText()
+        val phrases = SpellingPatches.particlePhrases(source)
+        val on = SpellingPatches.particleLines(DoublePinyinScheme.FLYPY, phrases, true)
+        val off = SpellingPatches.particleLines(DoublePinyinScheme.FLYPY, phrases, false)
+        val other = SpellingPatches.particleLines(DoublePinyinScheme.SHOUDAO, phrases, true)
+        assertTrue(on.any { "来了 lai:ld le:l" in it })
+        assertTrue(on.any { "好的 hao:h de:d" in it })
+        assertTrue(on.any { "是的 shi:u de:d" in it })
+        assertTrue(on.any { "是的 shi:s de:d" in it })
+        assertTrue(other.any { "来了 lai:ll le:l" in it })
+        assertTrue(other.any { "是的 shi:e de:d" in it })
+        assertFalse(other.any { "嗯 en:u" in it })
+        assertTrue(listOf(on, off, other).all { "  double_pinyin_tails: true" in it })
+        assertTrue(off.any { "ldl 来了" in it })
+        assertTrue(off.none { "hd 好的" in it || "encoded" in it || "lai:" in it })
+        assertEquals(on.distinct(), on)
+        val original = "patch:\n  translator/user_dict: my_words\n"
+        val first = SpellingPatches.patch(original, on)!!
+        assertEquals(first, SpellingPatches.patch(first, on))
+        assertEquals(SpellingPatches.patch(original, off), SpellingPatches.patch(first, off))
+        assertEquals(original, SpellingPatches.patch(first, emptyList()))
+    }
+
     @Test fun readsTheSchemaAlgebraInOrder() {
         assertEquals(listOf("erase/^hm$/", "abbrev/^([a-z]).+$/\$1/", "derive/^([nl])ve$/\$1ue/"),
             SpellingPatches.algebraOf(schema))
@@ -128,16 +152,14 @@ class SpellingPatchesTest {
         }
     }
 
-    /**
-     * 导入的 26 键全拼方案（朙月拼音等）：设置页的「邻键纠错」和强度滑条对它们能动，以前方案里没有纠错的键，引擎不纠。
-     * 现在补丁里补上纠错、用实测键位、强度按滑条（默认档同雾凇 2.3）。
-     */
-    @Test fun importedFullPinyinSchemasGetNeighborCorrectionAndStrength() {
+    @Test fun importedFullPinyinUsesMeasuredNeighborsOnlyOnAlphabeticLayout() {
+        fun patch(id: String, lead: TypoStrength.Lead = TypoStrength.LEAD_DEFAULT) =
+            SpellingPatches.importedCorrectionParts(InputProfiles.describe(id).layout.kind, lead).flatMap { it.lines }
         assertEquals(listOf("\"translator/enable_correction\": true", "\"translator/cyime_neighbor_correction\": true",
-            "\"t9/correction_lead_bias\": 2.3"),
-            SpellingPatches.importedCorrectionParts(TypoStrength.LEAD_DEFAULT).flatMap { it.lines })
-        assertEquals("\"t9/correction_lead_bias\": 99.0",
-            SpellingPatches.importedCorrectionParts(TypoStrength.Lead.NEVER).flatMap { it.lines }.last())
+            "\"t9/correction_lead_bias\": 2.3"), patch("luna_pinyin"))
+        assertEquals("\"t9/correction_lead_bias\": 99.0", patch("luna_pinyin", TypoStrength.Lead.NEVER).last())
+        assertTrue(patch("pinyin_18jian").isEmpty())
+        assertTrue(patch("t9_pinyin").isEmpty())
     }
 
     @Test fun anAndAngLeaveIanAndUanToTheirOwnGroups() {

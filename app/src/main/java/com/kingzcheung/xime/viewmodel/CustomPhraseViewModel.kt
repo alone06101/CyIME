@@ -3,9 +3,14 @@ package com.kingzcheung.xime.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.kingzcheung.xime.settings.ChineseSchemas
 import com.kingzcheung.xime.settings.DictEntry
+import com.kingzcheung.xime.settings.DoublePinyinScheme
 import com.kingzcheung.xime.settings.PersonalDictManager
 import com.kingzcheung.xime.settings.PhraseLineBreaks
+import com.kingzcheung.xime.settings.PinGroups
+import com.kingzcheung.xime.settings.SchemaManager
+import com.kingzcheung.xime.settings.SettingsPreferences
 import com.kingzcheung.xime.rime.RimeConfigHelper
 import com.kingzcheung.xime.rime.RimeEngine
 import kotlinx.coroutines.Dispatchers
@@ -32,15 +37,19 @@ data class CustomPhraseUiState(
     val editPlace: String = "",
     /** 固定的词（长按候选固定的、短语填了第几位的），按编码排。 */
     val pins: List<PinnedWord> = emptyList(),
-    /** 从文件导入短语以后的结果（#298）；没导入过是 null。 */
+    /** 设置页列的固定：按输入方式分组，我的短语带出的几条合成一行。 */
+    val pinRows: List<PinGroups.Row> = emptyList(),
+    /** 当前方案的组名，给「当前方案」筛选用。 */
+    val currentPinGroup: String = "",
+    /** 从文件导入、导出短语以后的结果（#298）；没导入导出过是 null。 */
     val importMessage: String? = null,
 )
 
 /** 一条固定：编码（九键是数字）、词、第几位（0 排第一）。 */
-data class PinnedWord(val code: String, val word: String, val place: Int)
+data class PinnedWord(val code: String, val word: String, val place: Int, val schema: String = "")
 
 /** 「固定在第几位」能填的范围，和引擎（candidate_pins.h kMaxPlace）一致。 */
-internal const val MAX_PHRASE_PLACE = 27
+internal const val MAX_PHRASE_PLACE = com.kingzcheung.xime.settings.PhraseImport.MAX_PLACE
 
 /** 编辑框里的位置：1…[MAX_PHRASE_PLACE] 才算，其它（空、0、太大、不是数字）都是不固定。 */
 internal fun phrasePlace(text: String): Int? = text.trim().toIntOrNull()?.takeIf { it in 1..MAX_PHRASE_PLACE }
@@ -84,16 +93,29 @@ class CustomPhraseViewModel(application: Application) : AndroidViewModel(applica
 
     /** 固定的词从引擎读（cyime_pins.txt 由引擎管，长按固定和这里改的是同一份）。读不到就空着。 */
     private suspend fun loadPins() {
-        val pins = withContext(Dispatchers.IO) {
+        val entries = _uiState.value.entries
+        val loaded = withContext(Dispatchers.IO) {
             try {
                 if (!RimeConfigHelper.prepareEngine(context)) return@withContext null
-                RimeEngine.getInstance().listPins().map { PinnedWord(it.code, it.text, it.place) }
+                val pins = RimeEngine.getInstance().listPins().map { PinnedWord(it.code, it.text, it.place, it.schema) }
                     .sortedWith(compareBy({ it.code }, { it.place }))
+                // 组名用方案文件里的名字（小鹤双拼等），九键、14 键等用内置名，和「语言与方案」页一致。
+                val fileNames = runCatching { SchemaManager.discoverSchemas(context).associate { it.schemaId to it.name } }
+                    .getOrDefault(emptyMap())
+                val name: (String) -> String = { id ->
+                    ChineseSchemas.displayName(id, fileNames[id] ?: DoublePinyinScheme.BUILTINS.firstOrNull { it.id == id }?.name ?: id)
+                }
+                // 只算词对得上固定的短语，导入了几千条短语也不慢。
+                val pinnedWords = pins.mapTo(HashSet()) { it.word }
+                val phraseCodes = entries.filter { it.word in pinnedWords }.groupBy { it.word }
+                    .mapValues { (_, same) -> same.flatMapTo(HashSet()) { PersonalDictManager.phraseTypedCodes(context, it.code) } }
+                val rows = PinGroups.rows(pins.map { PinGroups.Pin(it.code, it.word, it.place, it.schema) }, phraseCodes, name)
+                Triple(pins, rows, name(SettingsPreferences.getCurrentSchema(context)))
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) { null }
         } ?: return
-        _uiState.update { it.copy(pins = pins) }
+        _uiState.update { it.copy(pins = loaded.first, pinRows = loaded.second, currentPinGroup = loaded.third) }
     }
 
     private fun pinKey(code: String) = code.trim().filterNot { it == ' ' || it == '\'' }
@@ -124,12 +146,15 @@ class CustomPhraseViewModel(application: Application) : AndroidViewModel(applica
         loadPins()
     }
 
-    /** 固定的词那一组里点「取消」。 */
-    fun unpin(pin: PinnedWord) {
+    /** 固定的词那一组里点「取消」：短语合成的一行，几个键盘下的固定一起取消。 */
+    fun unpin(row: PinGroups.Row) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 try {
-                    if (RimeConfigHelper.prepareEngine(context)) RimeEngine.getInstance().unpinCode(pin.code, pin.word)
+                    if (RimeConfigHelper.prepareEngine(context)) {
+                        val engine = RimeEngine.getInstance()
+                        row.pins.forEach { engine.unpinCode(it.code, it.word) }
+                    }
                 } catch (cancelled: kotlinx.coroutines.CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {}
@@ -156,31 +181,76 @@ class CustomPhraseViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    /** 从文件批量导入短语（#298），格式见 [com.kingzcheung.xime.settings.PhraseImport]。已有的不重复加。 */
+    /**
+     * 从文件批量导入短语（#298），格式见 [com.kingzcheung.xime.settings.PhraseImport]。已有的不重复加；
+     * 文件里给了排序的换成文件里的，给了「固定在第几位」的按各键盘编码固定（已有的短语也补上）。
+     */
     fun importPhrases(uri: android.net.Uri) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
-                }.getOrNull()?.let(com.kingzcheung.xime.settings.PhraseImport::parse)
+                    context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                }.getOrNull()?.let { com.kingzcheung.xime.settings.PhraseImport.parse(com.kingzcheung.xime.settings.PhraseImport.decode(it)) }
             }
             if (result == null) {
                 _uiState.update { it.copy(importMessage = "无法打开文件") }
                 return@launch
             }
             val current = _uiState.value.entries
-            val added = com.kingzcheung.xime.settings.PhraseImport.merge(current, result.entries)
-            if (added.isNotEmpty()) {
-                val updated = current + added
+            val plan = com.kingzcheung.xime.settings.PhraseImport.plan(current, result.lines)
+            if (plan.added.isNotEmpty() || plan.updated.isNotEmpty()) {
+                val updated = current.mapIndexed { i, entry -> plan.updated[i] ?: entry } + plan.added
                 withContext(Dispatchers.IO) { PersonalDictManager.saveCustomPhrases(context, schemaId, updated) }
                 _uiState.update { it.copy(entries = updated, filteredEntries = filterEntries(updated, it.searchQuery)) }
                 withContext(Dispatchers.IO) { PersonalDictManager.applyCustomPhrases(context, schemaId) }
             }
+            val pinned = pinAll(plan.pins)
             _uiState.update {
                 it.copy(importMessage = com.kingzcheung.xime.settings.PhraseImport.message(
-                    added.size, result.entries.size - added.size, result.skipped))
+                    plan.added.size, plan.existing, result.skipped, plan.updated.size, pinned, result.badPlaces))
             }
         }
+    }
+
+    /** 导出我的短语到文件：每行「短语 Tab 编码 Tab 排序 Tab 固定在第几位」，再导入原样还原。 */
+    fun exportPhrases(uri: android.net.Uri) {
+        viewModelScope.launch {
+            loadPins()
+            val entries = _uiState.value.entries
+            val pinned = entries.count { placeOf(it) != null }
+            val ok = withContext(Dispatchers.IO) {
+                val text = com.kingzcheung.xime.settings.PhraseImport.export(entries, ::placeOf)
+                runCatching {
+                    context.contentResolver.openOutputStream(uri, "wt")?.use { it.write(text.toByteArray(Charsets.UTF_8)) } != null
+                }.getOrDefault(false)
+            }
+            _uiState.update {
+                it.copy(importMessage = if (!ok) "无法写入文件"
+                    else "已导出 ${entries.size} 条短语" + if (pinned > 0) "，其中 $pinned 条固定了位置" else "")
+            }
+        }
+    }
+
+    /**
+     * 导入的「固定在第几位」：每条按各键盘打出的编码固定，和编辑框里填第几位一样（已经固定在别的位置的挪过去；
+     * 同一编码同一位置只固定一个词，后固定的替换前者）。
+     * 返回固定上的条数（引擎没起来是 0）。
+     */
+    private suspend fun pinAll(pins: List<Pair<DictEntry, Int>>): Int {
+        if (pins.isEmpty()) return 0
+        val count = withContext(Dispatchers.IO) {
+            try {
+                if (!RimeConfigHelper.prepareEngine(context)) return@withContext 0
+                val engine = RimeEngine.getInstance()
+                pins.count { (entry, place) ->
+                    PersonalDictManager.phraseTypedCodes(context, entry.code).map { engine.pinCode(it, entry.word, place) }.any { it }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { 0 }
+        }
+        loadPins()
+        return count
     }
 
     fun updateEntry(index: Int, word: String, code: String, weight: Int? = null, place: Int? = null) {

@@ -145,14 +145,16 @@ struct T9ScriptOptions {
   double t9_final_g_word_margin_ = 0;
   bool t9_ngram_merge_segmentations_ = false;
   string t9_left_context_;
+  // t9/context_weight: share of the committed text's say in T9RescoreSentences (letter layouts; 0 = off).
+  double t9_context_weight_ = 0;
   string t9_neighbors_;
   size_t t9_more_sentences_min_keys_ = 0;
   bool t9_cache_with_correction_ = false;
   std::shared_ptr<CylmModel> t9_cylm_;
 
   // Resource paths resolved once per type and name. Resolving stats files in the user and shared
-  // data directories, and the translation reading this config is rebuilt on every key. A model
-  // installed later already needs a restart (T9NgramModel::Open remembers missing files too).
+  // data directories, and the translation reading this config is rebuilt on every key. Resolved again after
+  // T9NgramModel::ForgetOpened (the model files changed in the settings).
   static string T9ResolveOnce(const char* type_name, const char* suffix, const string& name);
   // Loaded once per file and kept: a translation (and this member) is rebuilt on every key, so a
   // weak cache reread the file per key. Lines are text<TAB>spelling<TAB>ln share.

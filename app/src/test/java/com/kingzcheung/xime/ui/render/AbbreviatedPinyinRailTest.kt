@@ -21,6 +21,7 @@ import com.kingzcheung.xime.ui.keyboard.AppFonts
 import com.kingzcheung.xime.ui.keyboard.KeyboardCallbacks
 import com.kingzcheung.xime.ui.keyboard.KeyboardDispatchAction
 import com.kingzcheung.xime.ui.keyboard.KeyboardView
+import com.kingzcheung.xime.ui.keyboard.PreeditEditCallbacks
 import com.kingzcheung.xime.ui.theme.KeyboardThemes
 import com.kingzcheung.xime.viewmodel.KeyboardUiState
 import com.kingzcheung.xime.viewmodel.KeyboardViewModel
@@ -86,34 +87,35 @@ class AbbreviatedPinyinRailTest {
             onKeyPress = { key, _ -> error("Unexpected key $key") },
             onCandidateSelect = { error("Unexpected commit") },
             onCommitText = { error("Unexpected symbol $it") },
-            onRequestPinyinSyllables = { revision, reply ->
-                val snapshot = choices()
-                assertEquals(revision, snapshot.engineRevision)
-                if (hold) deliver = { reply(snapshot) } else reply(snapshot.takeIf { hasReadings })
-            },
-            onSelectPinyinSyllable = { snapshot, index, reply ->
-                assertEquals(state.value.engineRevision, snapshot.engineRevision)
-                assertEquals(raw, snapshot.inputText)
-                val option = snapshot.options[index]
-                assertEquals(0, option.start)
-                assertEquals(1, option.end)
-                if (reject) {
-                    reject = false
-                    reply(null)
-                } else {
-                    picks += option.pinyin
-                    show(option.pinyin)
+            preeditEdit = PreeditEditCallbacks(
+                onRequestPinyinSyllables = { revision, reply ->
+                    val snapshot = choices()
+                    assertEquals(revision, snapshot.engineRevision)
+                    if (hold) deliver = { reply(snapshot) } else reply(snapshot.takeIf { hasReadings })
+                },
+                onSelectPinyinSyllable = { snapshot, index, reply ->
+                    assertEquals(state.value.engineRevision, snapshot.engineRevision)
+                    assertEquals(raw, snapshot.inputText)
+                    val option = snapshot.options[index]
+                    assertEquals(0, option.start)
+                    assertEquals(1, option.end)
+                    if (reject) {
+                        reject = false
+                        reply(null)
+                    } else {
+                        picks += option.pinyin
+                        show(option.pinyin)
+                        reply(choices())
+                    }
+                },
+                onUndoPinyinSyllable = { snapshot, _, reply ->
+                    assertEquals(state.value.engineRevision, snapshot.engineRevision)
+                    assertEquals(1, snapshot.chosen)
+                    undos += snapshot.inputText
+                    show(null)
                     reply(choices())
-                }
-            },
-            onUndoPinyinSyllable = { snapshot, _, reply ->
-                assertEquals(state.value.engineRevision, snapshot.engineRevision)
-                assertEquals(1, snapshot.chosen)
-                undos += snapshot.inputText
-                show(null)
-                reply(choices())
-            },
-        )
+                },
+            ))
         doReturn(mock<T9InputController>()).whenever(vm).bindT9Controller(callbacks)
         rule.runOnIdle {
             vm.dispatch(KeyboardDispatchAction.InputSessionStarted(false, "rime_ice"))
@@ -222,20 +224,21 @@ class AbbreviatedPinyinRailTest {
         val callbacks = KeyboardCallbacks(
             onKeyPress = { key, _ -> error("Unexpected raw key $key") },
             onCandidateSelect = { error("Unexpected commit") },
-            onRequestPinyinSyllables = { _, reply -> reply(choices()) },
-            onSelectPinyinSyllable = { snapshot, _, reply ->
-                assertEquals(choices(), snapshot)
-                check(pending == null)
-                pending = reply
-            },
-            onUndoPinyinSyllable = { snapshot, notConsumed, reply ->
-                assertEquals(choices(), snapshot)
-                check(pending == null)
-                undos += snapshot.chosen
-                rejected = notConsumed
-                pending = reply
-            },
-        )
+            preeditEdit = PreeditEditCallbacks(
+                onRequestPinyinSyllables = { _, reply -> reply(choices()) },
+                onSelectPinyinSyllable = { snapshot, _, reply ->
+                    assertEquals(choices(), snapshot)
+                    check(pending == null)
+                    pending = reply
+                },
+                onUndoPinyinSyllable = { snapshot, notConsumed, reply ->
+                    assertEquals(choices(), snapshot)
+                    check(pending == null)
+                    undos += snapshot.chosen
+                    rejected = notConsumed
+                    pending = reply
+                },
+            ))
         doReturn(mock<T9InputController>()).whenever(vm).bindT9Controller(callbacks)
         rule.runOnIdle {
             vm.dispatch(KeyboardDispatchAction.InputSessionStarted(false, "rime_ice"))

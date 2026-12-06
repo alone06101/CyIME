@@ -13,6 +13,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.net.URI
 import java.nio.ByteBuffer
 import java.util.Base64
 import java.util.UUID
@@ -105,12 +106,23 @@ internal object VolcengineSpeechApi {
         }
 
     /** 第一帧的请求参数：16 kHz 单声道 16 位 PCM；加标点、数字转阿拉伯数字。不传语种，中英混说交给接口自己认。 */
-    fun requestJson(): JSONObject = JSONObject()
+    fun requestJson(webSocketUrl: String? = null): JSONObject = JSONObject()
         .put("user", JSONObject().put("uid", "cyime"))
         .put("audio", JSONObject().put("format", "pcm").put("codec", "raw").put("rate", SAMPLE_RATE)
             .put("bits", 16).put("channel", 1))
         .put("request", JSONObject().put("model_name", "bigmodel").put("enable_itn", true)
-            .put("enable_punc", true).put("result_type", "full"))
+            .put("enable_punc", true).put("result_type", "full").apply {
+                // 二遍识别只在豆包官方优化版接口开启。其他自定义服务可沿用原有请求格式。
+                val uri = webSocketUrl?.let { runCatching { URI(it) }.getOrNull() }
+                if (uri != null && uri.scheme.equals("wss", ignoreCase = true) &&
+                    uri.host.equals(HOST, ignoreCase = true) && uri.userInfo == null &&
+                    (uri.port == -1 || uri.port == 443) && uri.rawPath?.trimEnd('/') == "/api/v3/sauc/bigmodel_async") {
+                    put("enable_nonstream", true)
+                    // 二遍按 800 ms 静音分句。整段 text 缺失时仍可用服务返回的完整分句定稿。
+                    put("end_window_size", 800)
+                    put("show_utterances", true)
+                }
+            })
 
     private fun header(type: Int, flags: Int, serialization: Int, compression: Int) = byteArrayOf(
         ((PROTOCOL_VERSION shl 4) or HEADER_SIZE).toByte(),
@@ -177,9 +189,12 @@ internal object VolcengineSpeechApi {
     /** 识别结果：result.text；它是空的时把 utterances 里的句子按顺序拼起来。没有 result 时为 null。 */
     fun resultText(json: JSONObject?): String? {
         val result = json?.optJSONObject("result") ?: (json?.opt("result") as? JSONArray)?.optJSONObject(0) ?: return null
-        result.optString("text").trim().takeIf { it.isNotEmpty() }?.let { return it }
+        (result.opt("text") as? String)?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
         val utterances = result.optJSONArray("utterances") ?: return ""
-        return (0 until utterances.length()).joinToString("") { utterances.optJSONObject(it)?.optString("text").orEmpty().trim() }
+        // 分句边界可能带有英文单词间的空格，只修剪整个结果两端。JSON null 不能上屏为 "null"。
+        return (0 until utterances.length()).joinToString("") {
+            (utterances.optJSONObject(it)?.opt("text") as? String).orEmpty()
+        }.trim()
     }
 
     /** 火山引擎的错误码 → 一句人话，后面跟接口自己给的原因。 */
@@ -254,7 +269,7 @@ internal object VolcengineSpeechApi {
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 // 请求参数和整段录音一次排进发送队列；服务器按顺序读，参数不对时回错误帧。
-                webSocket.send(encodeFullClientRequest(requestJson()).toByteString())
+                webSocket.send(encodeFullClientRequest(requestJson(url)).toByteString())
                 for (packet in encodeAudioPackets(pcm)) {
                     if (!webSocket.send(packet.toByteString())) { finish(null, "录音太长，发不出去"); webSocket.cancel(); return }
                 }
@@ -275,7 +290,7 @@ internal object VolcengineSpeechApi {
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                finish(null, "服务器断开了连接" + reason.takeIf { it.isNotBlank() }?.let { "：${shorten(it)}" }.orEmpty())
+                finish(null, "服务器已断开连接" + reason.takeIf { it.isNotBlank() }?.let { "：${shorten(it)}" }.orEmpty())
                 webSocket.close(1000, null)
             }
 
@@ -400,7 +415,7 @@ internal object VolcengineSpeechApi {
         private val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 synchronized(lock) {
-                    if (!webSocket.send(encodeFullClientRequest(requestJson()).toByteString())) return
+                    if (!webSocket.send(encodeFullClientRequest(requestJson(url)).toByteString())) return
                     opened = true
                     queued.forEach(::send)
                     queued.clear()
@@ -424,7 +439,7 @@ internal object VolcengineSpeechApi {
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                end(null, "服务器断开了连接" + reason.takeIf { it.isNotBlank() }?.let { "：${shorten(it)}" }.orEmpty())
+                end(null, "服务器已断开连接" + reason.takeIf { it.isNotBlank() }?.let { "：${shorten(it)}" }.orEmpty())
                 webSocket.close(1000, null)
             }
 

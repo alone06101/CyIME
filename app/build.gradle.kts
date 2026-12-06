@@ -22,6 +22,7 @@ apply(from = "build-logic/tasks-chinese.gradle.kts")
 apply(from = "build-logic/tasks-word-association.gradle.kts")
 apply(from = "build-logic/tasks-stroke.gradle.kts")
 apply(from = "build-logic/tasks-cangjie.gradle.kts")
+apply(from = "build-logic/tasks-char-coverage.gradle.kts")
 apply(from = "build-logic/tasks-t9-grammar.gradle.kts")
 apply(from = "build-logic/tasks-rime-manifest.gradle.kts")
 
@@ -93,14 +94,6 @@ android {
         unitTests.isReturnDefaultValues = true
         // Robolectric 渲染测试（如候选栏两端按钮对比图）需要真实资源与 assets。
         unitTests.isIncludeAndroidResources = true
-        // Compose/Robolectric 渲染测试一跑就是几十帧位图（ToolInfoPanelRenderTest 要在动态背景上逐帧画），
-        // 默认堆不够，会直接 java.lang.OutOfMemoryError: Java heap space。
-        // 2g 而不是 3g：GitHub runner 共 7GB 内存，堆开到 3g 加上 Metaspace 与 Robolectric 的位图，
-        // 会把进程推到被宿主 OOM-kill 的边缘（症状是测试报告目录为空、反而看不到真正的错）。
-        unitTests.all {
-            it.maxHeapSize = "2g"
-            it.maxParallelForks = 1
-        }
     }
 
     defaultConfig {
@@ -113,8 +106,8 @@ android {
         // 按发布批次定号：兼容修复升 PATCH，兼容功能升 MINOR 并归零 PATCH。
         // 不兼容变更升 MAJOR；日常编辑不逐次升号。完整规则见 docs/packaging.md。
         // versionCode 是独立递增的交付序号；同批普通版与内置版共用。
-        versionCode = 20261554
-        versionName = "1.15.110"
+        versionCode = 20261609
+        versionName = "1.16.8"
 
 
         // Isolated Compose rendering on a local x86 emulator; ordinary device tests keep the full app.
@@ -346,7 +339,6 @@ dependencies {
 
     // Navigation
     implementation(libs.androidx.navigation.compose)
-    implementation(libs.androidx.work.runtime.ktx)
 
     // Lifecycle
     implementation(libs.androidx.lifecycle.runtime)
@@ -371,6 +363,8 @@ dependencies {
 
     // Autofill inline suggestions (API 30+)
     implementation(libs.androidx.autofill)
+    // 折叠屏：分体两半居中在折痕两边、半折时键盘铺满下半屏（KeyboardFoldWatcher）。
+    implementation(libs.androidx.window)
 
     // exp4j for calculator expression evaluation
     implementation(libs.exp4j)

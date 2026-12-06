@@ -50,8 +50,10 @@ class GlideDecoder(
     syllables: List<String>? = null,
     /** 轨迹至少多长（键宽）才认；九键另给（[T9Glide.MIN_PATH]）。 */
     private val minPath: Float = MIN_PATH_KEYS,
+    /** 仅 26 键全拼提供，短词和主词表命中无需打开扩展表。 */
+    private val phrases: (() -> GlidePhrases?)? = null,
 ) {
-    private val syllableGlide = syllables?.let { SyllableGlide(keyboard, it) }
+    private val syllableGlide = syllables?.let { SyllableGlide(keyboard, it, words) }
     /** [shape] 是合并相邻重复字母后的写法，形状相同的词只比一次。 */
     private class Template(val word: String, val shape: String, val prior: Float, val xs: FloatArray, val ys: FloatArray)
 
@@ -85,11 +87,66 @@ class GlideDecoder(
         endY = FloatArray(templates.size) { templates[it].ys[SAMPLES - 1] }
     }
 
+    // Filter by both endpoints before visiting individual templates. Resampling can
+    // move the last point slightly, so cover the actual bounds for each key.
+    private class KeyGroup(size: Int) {
+        val members = java.util.BitSet(size)
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+
+        fun add(i: Int, x: Float, y: Float) {
+            members.set(i)
+            minX = min(minX, x)
+            minY = min(minY, y)
+            maxX = max(maxX, x)
+            maxY = max(maxY, y)
+        }
+
+        fun near(x: Float, y: Float, bound: Float): Boolean {
+            val dx = x - x.coerceIn(minX, maxX)
+            val dy = y - y.coerceIn(minY, maxY)
+            return dx * dx + dy * dy <= bound
+        }
+    }
+
+    private fun groupKeys(first: Boolean): Collection<KeyGroup> {
+        val groups = HashMap<Char, KeyGroup>()
+        for (i in templates.indices) {
+            val word = templates[i].word
+            val key = if (first) word.first() else word.last()
+            val group = groups.getOrPut(key) { KeyGroup(templates.size) }
+            if (first) group.add(i, startX[i], startY[i]) else group.add(i, endX[i], endY[i])
+        }
+        return groups.values
+    }
+
+    private val starts = if (syllableGlide != null) groupKeys(true) else null
+    private val ends = if (syllableGlide != null) groupKeys(false) else null
+
+    private fun matching(groups: Collection<KeyGroup>, x: Float, y: Float, bound: Float): java.util.BitSet {
+        val bits = java.util.BitSet(templates.size)
+        for (group in groups) if (group.near(x, y, bound)) bits.or(group.members)
+        return bits
+    }
+
     val size: Int get() = templates.size
 
+    /** 合并相邻重复字母后的写法 → 这样写的词（按词频）；九键同一条线的词形状完全一样。 */
+    private val byShape: Map<String, List<Template>> by lazy { templates.groupBy { it.shape } }
+
+    /**
+     * 和 [candidate] 形状完全一样（只差连按同一个键）的词表词，按同一笔的形状代价加各自的词频先验算代价；不含它自己。
+     * 九键滑行按前文、习惯重排时，这些词识别本身分不出来，都要拿来比（#214）。
+     */
+    fun sameShape(candidate: GlideCandidate): List<GlideCandidate> =
+        byShape[collapseRepeats(candidate.word)].orEmpty().filter { it.word != candidate.word }
+            .map { GlideCandidate(it.word, candidate.shape + it.prior * PRIOR_WEIGHT, candidate.shape) }
+
     /** [xs]/[ys] 为与键中心同一坐标系的轨迹点；轨迹过短或没有足够接近的词时返回空表。 */
-    fun decode(xs: FloatArray, ys: FloatArray, limit: Int = 6): List<GlideCandidate> {
-        if (xs.size < 2 || xs.size != ys.size) return emptyList()
+    fun decode(xs: FloatArray, ys: FloatArray, limit: Int = 6, ts: LongArray? = null): List<GlideCandidate> {
+        if (limit <= 0 || xs.size < 2 || xs.size != ys.size) return emptyList()
         val unit = keyboard.keyUnit
         val qx = FloatArray(xs.size) { xs[it] / unit }
         val qy = FloatArray(ys.size) { ys[it] / unit }
@@ -100,7 +157,13 @@ class GlideDecoder(
         // 先比平方（略放宽）筛掉远的词，留下的再照原样开方比较，结果与直接开方一样。
         val near = maxEndpoint * maxEndpoint * 1.001f
         val reachable = ArrayList<Reachable>()
-        for (index in templates.indices) {
+        val matches = if (starts == null || ends == null) null else
+            matching(starts, sx[0], sy[0], near).apply { and(matching(ends, sx[last], sy[last], near)) }
+        // Iterate in original dictionary order so equal costs stay stable.
+        var next = matches?.nextSetBit(0) ?: 0
+        while (next >= 0 && next < templates.size) {
+            val index = next
+            next = matches?.nextSetBit(index + 1) ?: (index + 1)
             val ax = sx[0] - startX[index]; val ay = sy[0] - startY[index]
             if (ax * ax + ay * ay > near) continue
             val bx = sx[last] - endX[index]; val by = sy[last] - endY[index]
@@ -137,8 +200,11 @@ class GlideDecoder(
         }
         // 按音节认出的编码不在词表里时，与词表结果用同一把尺子（形状 + 起止点）比，词频按比词表最后一名还差算。
         // 直线路过的键加不加，形状几乎一样，按音节识别自己的名次（[SYLLABLE_RANK_COST]）分先后。
-        syllableGlide?.decode(xs, ys)?.forEachIndexed { rank, code ->
-            if (code in known || code.length > MAX_WORD) return@forEachIndexed
+        var longGeometry: Float? = null
+        val path = syllableGlide?.decodePath(qx, qy, limit = 3, ts = ts)
+        val codes = path?.codes.orEmpty()
+        codes.forEachIndexed { rank, code ->
+            if (code in known || code.length > MAX_SENTENCE_KEYS) return@forEachIndexed
             val shape = collapseRepeats(code)
             // 末尾多按几下同一个键（naer / naerrr）划出来一模一样，只留名次靠前的那串。
             if (results.any { collapseRepeats(it.word) == shape }) return@forEachIndexed
@@ -148,17 +214,97 @@ class GlideDecoder(
             val start = hypot(sx[0] - tx[0], sy[0] - ty[0])
             val end = hypot(sx[last] - tx[last], sy[last] - ty[last])
             if (start > maxEndpoint || end > maxEndpoint) return@forEachIndexed
+            // 一笔划几个词的长编码：整笔只取 [SAMPLES] 个点，十几个键的形状比不准（对的那串常被判成差得远，或者和认错一个键的
+            // 那串分不出先后），所以不按形状筛，也不按形状重排：都用按音节识别第一名的形状代价，先后照它给的名次。
+            val long = shape.length > LONG_SHAPE_KEYS
             val dtw = shapes.getOrPut(shape) { dtw(sx, sy, tx, ty) }
-            if (dtw > MAX_SHAPE) return@forEachIndexed
-            val geometry = dtw + (start + end) / 2f * ENDPOINT_WEIGHT
+            if (!long && dtw > MAX_SHAPE) return@forEachIndexed
+            val own = dtw + (start + end) / 2f * ENDPOINT_WEIGHT
+            val geometry = if (long) longGeometry ?: own.coerceAtMost(MAX_SHAPE).also { longGeometry = it } else own
             results += GlideCandidate(code, geometry + UNLISTED_PRIOR * PRIOR_WEIGHT + rank * SYLLABLE_RANK_COST, geometry, listed = false)
         }
-        return results.sortedWith(compareBy<GlideCandidate> { it.cost }.thenBy { it.word }).take(limit)
+        val ordered = results.sortedWith(compareBy<GlideCandidate> { it.cost }.thenBy { it.word })
+        val first = ordered.firstOrNull()
+        // 长笔有时被更常见但少了一段的整词挤掉，甚至目标本身在主表却被起点过滤。
+        // 仅全拼提供采样时间。重新比较音节路径，避免词表内外两套先验重复惩罚长句。
+        if (first?.listed == true && codes.isNotEmpty() && codes.first() != first.word &&
+            codes.first().length > LONG_SHAPE_KEYS && path?.timed == true) {
+            val better = compareLongPaths(qx, qy, first, codes)
+            if (better != null) return (listOf(better) + ordered.filterNot { it.word == better.word }).take(limit)
+        }
+        if (phrases == null || first == null || first.listed || first.word.length !in GlidePhrases.LENGTHS) {
+            return ordered.take(limit)
+        }
+        val nearby = phrases()?.matches(first.word).orEmpty()
+        if (nearby.isEmpty()) return ordered.take(limit)
+        val best = matchPhrase(qx, qy, first.word, nearby) ?: return ordered.take(limit)
+        // 与长编码共用几何分，保留原首选和其它备选。短语只有拼音，仍然交给 Rime 选字。
+        val promoted = first.copy(word = best, cost = first.cost - SYLLABLE_RANK_COST)
+        return (listOf(promoted) + ordered.filterNot { it.word == best }).take(limit)
+    }
+
+    /** 相同采样密度下复核整笔。词表内外各自的 32 点代价不能用于判断局部折返。 */
+    private inner class FinePath(x: FloatArray, y: FloatArray) {
+        private val samples = resampleTo(x, y, PHRASE_SAMPLES)
+
+        fun cost(code: String, endpoints: Boolean = false): Float {
+            val (sx, sy) = samples
+            val px = FloatArray(code.length)
+            val py = FloatArray(code.length)
+            for (i in code.indices) {
+                val p = keyboard.centers[code[i]] ?: return Float.POSITIVE_INFINITY
+                px[i] = p.first / keyboard.keyUnit
+                py[i] = p.second / keyboard.keyUnit
+            }
+            val (tx, ty) = resampleTo(px, py, sx.size)
+            val shape = dtw(sx, sy, tx, ty)
+            if (!endpoints) return shape
+            val start = hypot(sx.first() - tx.first(), sy.first() - ty.first())
+            val end = hypot(sx.last() - tx.last(), sy.last() - ty.last())
+            // 音节搜索第二遍会修正整笔偏移，原始坐标也给它保留相同的余量。
+            if (max(start, end) > maxEndpoint + SyllableGlide.OFFSET_MAX) return Float.POSITIVE_INFINITY
+            return shape + (start + end) / 2f * ENDPOINT_WEIGHT
+        }
+    }
+
+    private fun compareLongPaths(x: FloatArray, y: FloatArray, first: GlideCandidate, codes: List<String>): GlideCandidate? {
+        val path = FinePath(x, y)
+        // 不足一个音节顺位的几何差保留整词，防止轻微抖动把短词拆成长串。
+        var best = min(MAX_SHAPE, path.cost(first.word, endpoints = true)) - SYLLABLE_RANK_COST
+        var winner: GlideCandidate? = null
+        codes.forEachIndexed { rank, code ->
+            if (code == first.word || code.length !in (LONG_SHAPE_KEYS + 1)..MAX_SENTENCE_KEYS) return@forEachIndexed
+            val shape = path.cost(code, endpoints = true)
+            val score = shape + rank * SYLLABLE_RANK_COST
+            if (score < best) {
+                best = score
+                winner = GlideCandidate(code, first.cost - SYLLABLE_RANK_COST, shape, listed = code in known)
+            }
+        }
+        return winner
+    }
+
+    /** 只复核近邻短语，要求与原码的路径接近且绝对偏差不过大。 */
+    private fun matchPhrase(x: FloatArray, y: FloatArray, first: String, matches: List<String>): String? {
+        val path = FinePath(x, y)
+        var bound = min(MAX_PHRASE_SHAPE, path.cost(first) + PHRASE_SLACK)
+        var best: String? = null
+        for (phrase in matches) {
+            if (phrase in known) continue
+            val score = path.cost(phrase)
+            if (score < bound) { best = phrase; bound = score }
+        }
+        return best
     }
 
     companion object {
+        private const val PHRASE_SAMPLES = 64
+        private const val MAX_PHRASE_SHAPE = 0.60f
+        private const val PHRASE_SLACK = 0.10f
         const val SAMPLES = 32
-        const val MAX_WORD = 20
+        const val MAX_WORD = 40
+        // 连划多个词的中文编码可以比单个词表模板更长。
+        const val MAX_SENTENCE_KEYS = 72
         const val MIN_PATH_KEYS = 0.75f
         const val MAX_ENDPOINT = 1.0f
         const val MAX_SHAPE = 1.0f
@@ -170,6 +316,8 @@ class GlideDecoder(
         /** 词表外、按音节认出的编码的词频先验（词表内 0～1）。 */
         const val UNLISTED_PRIOR = 1.5f
         const val SYLLABLE_RANK_COST = 0.05f
+        /** 合并重复字母后超过这么多个键的编码算「长」：按音节识别的结果不再按整笔形状筛和重排。 */
+        const val LONG_SHAPE_KEYS = 8
 
         internal fun collapseRepeats(word: String): String = buildString {
             for (char in word) if (isEmpty() || last() != char) append(char)
@@ -253,7 +401,7 @@ class GlideDecoder(
          * 最后的结果只会更大，这个词反正进不了前几名，排出的候选与算完一样。
          */
         private fun dtw(ax: FloatArray, ay: FloatArray, bx: FloatArray, by: FloatArray, bound: Float = MAX_SHAPE): Float {
-            val n = SAMPLES
+            val n = ax.size
             val band = max(1, BAND)
             var previous = FloatArray(n + 1) { Float.POSITIVE_INFINITY }
             var current = FloatArray(n + 1) { Float.POSITIVE_INFINITY }

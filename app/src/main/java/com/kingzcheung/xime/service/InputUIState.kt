@@ -1,6 +1,9 @@
 package com.kingzcheung.xime.service
 
 import com.kingzcheung.xime.settings.SchemaInfo
+import com.kingzcheung.xime.settings.InputLanguage
+import com.kingzcheung.xime.settings.InputProfiles
+import com.kingzcheung.xime.settings.LayoutKind
 import com.kingzcheung.xime.settings.SettingsPreferences
 import com.kingzcheung.xime.speech.RecognitionState
 import com.kingzcheung.xime.keyboard.ToolbarButton
@@ -63,6 +66,8 @@ data class InputUIState(
     val t9SelectedCandidatePinyin: String = "",
     val toolbarButtons: List<String> = ToolbarButton.DEFAULT_VISIBLE.map { it.id },
     val menuButtons: List<String> = ToolbarButton.DEFAULT_MENU.map { it.id },
+    /** 键盘下方那排按钮（开关关着时为空，见 SettingsPreferences.getBottomButtons）。 */
+    val bottomButtons: List<String> = emptyList(),
     /** 已启用插件声明的工具栏按钮（候选池）。渲染时与内置按钮合并，插件禁用/卸载后自动不显示。 */
     val toolbarPluginButtons: List<ToolbarButtonItem.Plugin> = emptyList(),
     val isCompact: Boolean = false,
@@ -89,6 +94,8 @@ data class InputUIState(
     val toolPanelInputFocused: Boolean = false,
     /** The clipboard search bar above the keyboard is open; it types through the tool-panel input channel. */
     val clipboardSearchVisible: Boolean = false,
+    /** The search bar searches emoji (opened from the emoji panel) instead of the clipboard; same bar, same keys. */
+    val emojiSearch: Boolean = false,
     /** > 0 while clipboard search runs in a minimized floating keyboard because the screen was too short. */
     val clipboardSearchFloatingHeightDp: Int = 0,
     /** 当前打开面板的插件 id。 */
@@ -110,9 +117,18 @@ data class InputUIState(
     /** 翻译栏开着时离线翻译模型的下载进度 0~1（栏里输入框底下画一条进度线）；没在下载是 null。 */
     val toolPanelDownloadProgress: Float? = null,
     val clipboardSyncEnabled: Boolean = false,
+    /** 英文单词方案会替换母语方案，只记切入时的布局类型，旋转后按新窗口重新算高度。 */
+    val englishWordSourceLayout: LayoutKind? = null,
 ) {
     val inputProfile: com.kingzcheung.xime.settings.InputProfile get() {
         val entry = schemas.firstOrNull { it.schemaId == currentSchemaId }
         return com.kingzcheung.xime.settings.InputProfiles.current(currentSchemaId, isAsciiMode, entry?.language, entry?.scheme)
+    }
+
+    /** 直接英文仍挂在母语方案上，单词模式则需沿用切换前的布局。 */
+    internal fun nativeKeyboardLayout(): LayoutKind? {
+        val entry = schemas.firstOrNull { it.schemaId == currentSchemaId }
+        val native = InputProfiles.current(currentSchemaId, false, entry?.language, entry?.scheme)
+        return if (native.language == InputLanguage.ENGLISH) englishWordSourceLayout else native.layout.kind
     }
 }

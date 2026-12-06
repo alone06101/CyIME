@@ -1,15 +1,19 @@
 #include "candidate_policy.h"
 #include "candidate_pins.h"
 #include "basic_particle_choices.h"
+#include "mixed_input.h"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 #include <utility>
 #include <utf8.h>
 #include <rime/candidate.h>
@@ -43,6 +47,40 @@ thread_local bool omission_inserted = false;
 // The refresh after a pause put a completion of the last syllable first (TailCompletion).
 thread_local bool completion_led = false;
 thread_local an<Candidate> pending_digit_edit;
+// How common English and mixed words are in Chinese text (cyime_english_weights.txt, built by prepareChineseDictionaries
+// from word model and public corpus counts): lowercase text -> dictionary weight in ln units (ln count - ln 1e8, as
+// Dictionary's kS), and the weight from which a word counts as common (median of base.dict's two-character words).
+// Empty when the file is missing: everything then behaves as before 2026-12-04.
+std::unordered_map<std::string, double> english_weights;
+double english_common = 0.0;
+
+// The text's weight, or null when it was not measured (en_ext's brand names; any non-ASCII-letter text).
+const double* EnglishWeight(const std::string& text) {
+  if (english_weights.empty()) return nullptr;
+  std::string key = text;
+  for (auto& ch : key) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  const auto it = english_weights.find(key);
+  return it == english_weights.end() ? nullptr : &it->second;
+}
+
+void LoadEnglishWeights(const std::string& path) {
+  english_weights.clear();
+  english_common = 0.0;
+  std::ifstream in(path);
+  const double scale = std::log(1e8);
+  double common = 0.0;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.rfind("#! common\t", 0) == 0) { common = std::atof(line.c_str() + 10); continue; }
+    if (line.empty() || line[0] == '#') continue;
+    const auto tab = line.find('\t');
+    if (tab == std::string::npos) continue;
+    const double count = std::atof(line.c_str() + tab + 1);
+    if (count > 0) english_weights[line.substr(0, tab)] = std::log(count) - scale;
+  }
+  if (common <= 0) { english_weights.clear(); return; }
+  english_common = std::log(common) - scale;
+}
 
 std::vector<std::string> HanCharacters(const std::string& text) {
   std::vector<std::string> chars;
@@ -261,6 +299,13 @@ class EditLookup : public Engine {
   the<EditLookup> taps_;
 };
 
+// Consumed synchronously while the menu is built. No editor text is kept across compositions.
+struct PhraseContext {
+  const T9NgramModel* model = nullptr;
+  string left;
+  double weight = 0;
+};
+
 class PolicyTranslation : public Translation {
  public:
   PolicyTranslation(an<Translation> source, const std::string& input, bool numeric, Translator* omission,
@@ -270,9 +315,10 @@ class PolicyTranslation : public Translation {
                     Dictionary* pause_letters = nullptr, bool merged_corrections = false,
                     Dictionary* omission_dict = nullptr,
                     const std::function<bool(const an<Candidate>&, const an<Candidate>&)>& completion_leads = nullptr,
-                    bool deep_mixed = false)
+                    bool deep_mixed = false, bool common_english_only = false,
+                    const PhraseContext& context = {})
       : source_(source), end_(input.size()), drop_corrections_(drop_corrections),
-        merged_corrections_(merged_corrections) {
+        merged_corrections_(merged_corrections), common_english_only_(common_english_only) {
     // Bound the work independently of dictionary size. This is native candidate
     // identity-preserving ordering, not a separate UI list with stale indices.
     for (size_t i = 0; i < 64 && !source_->exhausted(); ++i) {
@@ -365,6 +411,7 @@ class PolicyTranslation : public Translation {
         std::rotate(weaker, sentence, sentence + 1);
     }
     for (size_t i = 0; i < slots.size(); ++i) head_[slots[i]] = ranked[i].candidate;
+    if (context.model && head_.size() >= 2) PreferHomophone(context);
     KeepFixedOrder();
     // Fuzzy pinyin (模糊音) only adds readings: the first word is always one the typed letters spell (2026-11-05:
     // with n/l on, ne gave 了 before 呢 and neng 冷 before 能, the frequent fuzzy word winning by weight). The best
@@ -398,6 +445,11 @@ class PolicyTranslation : public Translation {
         return c->start() == 0 && c->end() == end_ && c->text() == input && c->type() == "table";
       });
       if (exact != head_.end()) {
+        // 2026-12-04 (他：「bug 都在 不过 前面 这种就不合理 但是 ok 这种中文也常用的应该在前面」): a guessed abbreviation at
+        // least as common as the English word in Chinese text keeps its place (不过 for bug, 2.1M against 0.12M); a
+        // rarer one does not (偶看 for ok, 6256 against 0.19M). cyime_english_weights.txt; an English word it does not
+        // measure goes up past every guess as before.
+        const double* english = EnglishWeight(input);
         auto insertion = exact;
         while (insertion != head_.begin()) {
           auto previous = insertion - 1;
@@ -405,6 +457,7 @@ class PolicyTranslation : public Translation {
           if (SameWordOtherCase(*previous, input, end_)) { insertion = previous; continue; }
           if (!phrase || HanCharacters(phrase->text()).empty() ||
               (SpellingCoverage(phrase) >= 1.0 && !Corrected(phrase))) break;
+          if (english && !Corrected(phrase) && phrase->weight() >= *english) break;
           insertion = previous;
         }
         std::rotate(insertion, exact, exact + 1);
@@ -720,10 +773,11 @@ class PolicyTranslation : public Translation {
               })) continue;
           const double own = weight(c);
           auto old = std::find_if(head_.begin(), head_.end(), same);
-          // 14 keys: the same word already further down may read only part of the keys (我们 for QOm of QOmBE); the
-          // pause reading of all of them goes in instead, so choosing it takes every key.
+          // 26 keys & 14 keys (#781): the same word already further down may read only part of the keys
+          // (e.g. 你好 for niho of nihoa, or 我们 for QOm of QOmBE); never replace a full-input pause reading
+          // with a partial candidate, otherwise tapping it consumes only part of the input and requires a second tap.
           if (old != head_.end()) {
-            if (!pause_letters || (*old)->end() == end_) c = *old;
+            if ((*old)->end() == end_) c = *old;
             head_.erase(old);
           }
           seen_.insert(c->text());
@@ -847,6 +901,76 @@ class PolicyTranslation : public Translation {
     const auto p = As<Phrase>(Candidate::GetGenuineCandidate(c));
     return p && (p->type() == "user_phrase" || p->entry().commit_count > 0);
   }
+  // Direct dictionary hits bypass sentence rescoring. Only compare the same fully typed reading
+  // in the existing menu, moving the native candidate so selection and learning follow it.
+  void PreferHomophone(const PhraseContext& context) {
+    const auto& model = *context.model;
+    const auto& left = context.left;
+    if (left.size() < 2 || left.front() != '\x1e') return;
+    const auto first = As<Phrase>(Candidate::GetGenuineCandidate(head_.front()));
+    if (!first || first->type() != "phrase" || As<Sentence>(first) || Learned(head_.front()) ||
+        first->start() != 0 || first->end() != end_ || !first->spelt_in_full()) return;
+
+    auto run = left.end();
+    for (size_t n = 0; n < 16 && run != left.begin() + 1; ++n) {
+      auto at = run;
+      const auto ch = utf8::unchecked::prior(at);
+      if (!((ch >= 0x3400 && ch <= 0x4dbf) || (ch >= 0x4e00 && ch <= 0x9fff) || ch == 0x3007)) break;
+      run = at;
+    }
+    if (run == left.end()) return;
+    vector<int32_t> parts;
+    model.Decompose(string(run, left.end()), &parts);
+    constexpr auto unseen = T9NgramModel::kUnseen;
+    const auto prev = parts.back();
+    const auto prev2 = parts.size() > 1 ? parts[parts.size() - 2] : run == left.begin() + 1 ? unseen : model.Bos();
+    const auto top = model.Id(first->text());
+    if (prev == unseen || top == unseen) return;
+
+    // Backoff alone gives every homophone the same lift, preserving the dictionary order.
+    double split_best = model.LogProb3(prev2, prev, top);
+    const double top_lift = split_best - model.LogProb(unseen, top);
+    double best = 0;
+    size_t winner = 0;
+    // Recover the last complete model token (解 + 封, 不太 + 行). Never peel 解 off 了解.
+    auto last = left.end();
+    do {
+      utf8::unchecked::prior(last);
+    } while (last != run && model.Id(&*last, left.end() - last) != prev);
+    const string tail(last, left.end());
+    double joined_best = -std::numeric_limits<double>::infinity();
+    double joined_top = joined_best;
+    size_t joined_winner = 0;
+    for (size_t i = 0; i < std::min<size_t>(16, head_.size()); ++i) {
+      const auto p = As<Phrase>(Candidate::GetGenuineCandidate(head_[i]));
+      if (!p || p->type() != "phrase" || As<Sentence>(p) || Learned(head_[i]) ||
+          p->start() != 0 || p->end() != end_ || !p->is_exact_match() || p->code() != first->code() ||
+          HanCharacters(p->text()).size() != first->code().size()) break;
+      const auto compound = model.Id(tail + p->text());
+      if (compound != unseen) {
+        const double score = model.Start(compound, false);
+        if (!i) joined_top = score;
+        if (score > joined_best) { joined_best = score; joined_winner = i; }
+      }
+      if (i == 0) continue;
+      const auto id = model.Id(p->text());
+      if (id == unseen) continue;
+      const double split = model.LogProb3(prev2, prev, id);
+      split_best = std::max(split_best, split);
+      const double lift = split - model.LogProb(unseen, id);
+      if (lift <= top_lift + 1e-6) continue;
+      const double gain = p->weight() - first->weight() + context.weight * (lift - top_lift);
+      if (gain > best) { best = gain; winner = i; }
+    }
+    // Compare against the strongest split (硫 + 磺), not just the first dictionary entry.
+    // Require 20:1 to promote a compound, but keep a leading compound that already beats the split.
+    const double separate = model.Start(prev, false) + split_best;
+    if (joined_best > separate + std::log(20.0))
+      winner = joined_winner;
+    else if (joined_top >= separate)
+      return;
+    if (winner) std::rotate(head_.begin(), head_.begin() + winner, head_.begin() + winner + 1);
+  }
   // Pairs the user ranks for himself, whatever was learned (2026-10-31): the plain 那个 comes
   // before the question 哪个 on the same span, even after picking 哪个 more often. Only the
   // first word moves, to just before the second; nothing else changes place.
@@ -862,12 +986,18 @@ class PolicyTranslation : public Translation {
       std::rotate(second, first, first + 1);
     }
   }
-  // A word of double pinyin's mixed-word tables (en_dicts/cn_en_<scheme>) with letters and Chinese, spelt by the
+  // Double pinyin's mixed-word tables: since 2026-12-04 compiled dictionaries with a user dictionary
+  // (cyime_cn_en_flypy, cyime_cn_en_<scheme>), so a pick is remembered; before, read-only en_dicts/cn_en_<scheme>.
+  // 26 keys' own table is cyime_cn_en (no underscore after it).
+  static bool DoublePinyinMixedTable(const string& name) {
+    return name.rfind("en_dicts/cn_en_", 0) == 0 || name.rfind("cyime_cn_en_", 0) == 0;
+  }
+  // A word of double pinyin's mixed-word tables (DoublePinyinMixedTable) with letters and Chinese, spelt by the
   // whole input.
   static bool MixedWord(const an<Candidate>& c, size_t end) {
     if (!c || c->start() != 0 || c->end() != end || (c->type() != "table" && c->type() != "user_table")) return false;
     const auto p = As<Phrase>(Candidate::GetGenuineCandidate(c));
-    if (!p || !p->language() || p->language()->name().rfind("en_dicts/cn_en_", 0) != 0) return false;
+    if (!p || !p->language() || !DoublePinyinMixedTable(p->language()->name())) return false;
     bool latin = false, other = false;
     for (unsigned char ch : p->text()) {
       if (std::isalpha(ch)) latin = true;
@@ -875,8 +1005,28 @@ class PolicyTranslation : public Translation {
     }
     return latin && other;
   }
+  // An English or mixed word that is not common in Chinese text (cyime_english_weights.txt), listed by a Chinese layout:
+  // with 中英混输 off it is not offered (2026-12-04, 他：「中英混输就应该控制那些不常用的词 就不能打出来」; 群友：关了中英混输
+  // 还联想英文). Common ones (ok, bug, B站) stay. Words the user picked before, custom phrases, imported word lists and
+  // words the file does not measure are kept; so are the English words layout's own words (no Chinese table).
+  static bool UncommonEnglish(const an<Candidate>& c) {
+    const auto p = As<Phrase>(Candidate::GetGenuineCandidate(c));
+    if (!p || As<Sentence>(p) || !p->language() || p->type() == "user_phrase" || p->entry().commit_count > 0) return false;
+    const auto& name = p->language()->name();
+    if (name.find("custom_phrase") != std::string::npos || name.rfind("user_cyime_cells", 0) == 0) return false;
+    const auto& text = p->text();
+    if (std::none_of(text.begin(), text.end(), [](unsigned char ch) { return std::isalpha(ch); })) return false;
+    // English of Chinese layouts: 26 keys' melt_eng, nine and 14 keys' tables, the mixed-word tables; elsewhere only
+    // words with Chinese characters in them (mixed words of the pinyin dictionary, B站 in cyime_mixed).
+    const bool english_table = name == "melt_eng" || name == "cyime_t9_english" || name == "cyime_k14_english" ||
+                               name == "cyime_cn_en" || DoublePinyinMixedTable(name);
+    if (!english_table && HanCharacters(text).empty()) return false;
+    const double* weight = EnglishWeight(text);
+    return weight && *weight < english_common;
+  }
   an<Candidate> Prepare(an<Candidate> cand) {
     if (!cand || hidden.count(cand->text())) return nullptr;
+    if (common_english_only_ && UncommonEnglish(cand)) return nullptr;
     // Two letters or fewer in full pinyin: only a one-key slip on a whole syllable is corrected (wp → 我, ni typed
     // nu). A correction that reads the letters as a longer syllable invents one (2026-11-11: ok gave 空 kong second,
     // and an emoji for it third, only with 邻键纠错 on). Longer input keeps every correction.
@@ -924,6 +1074,7 @@ class PolicyTranslation : public Translation {
   bool drop_corrections_ = false;
   bool merged_corrections_ = false;
   bool merged_corrected_whole_ = false;
+  bool common_english_only_ = false;
   CandidateList head_;
   CandidateList tail_;  // read ahead past the first 64 for a mixed word (deep_mixed), not yet prepared
   std::set<std::string> seen_;
@@ -940,14 +1091,19 @@ class CandidatePolicy : public Filter {
   explicit CandidatePolicy(const Ticket& ticket) : Filter(ticket), particles_(ticket) {
     ticket.schema->config()->GetBool("cyime_particle_shortcuts/selected_tail", &selected_tail_);
     engine_->schema()->config()->GetString("cyime_omission_schema", &omission_id_);
-    // Swapped-letter correction is on only in full pinyin (26 keys); double pinyin, 14 keys and nine keys
-    // keep their short-input corrections (a two-key slip in double pinyin is a whole syllable).
-    engine_->schema()->config()->GetBool("translator/cyime_transposition_correction", &full_pinyin_);
-    // Double pinyin's mixed-word table (cn_en/user_dict: en_dicts/cn_en_<scheme>); see PolicyTranslation.
+    // Full pinyin keeps its short-input guard when swapped-key correction is explicitly disabled.
+    // Double pinyin and merged keys have no such setting and keep their two-key corrections.
+    bool swap_enabled = false;
+    full_pinyin_ = ticket.schema->config()->GetBool("translator/cyime_transposition_correction", &swap_enabled) &&
+                   (swap_enabled || ticket.schema->config()->IsMap("full_pinyin"));
+    // Double pinyin's mixed-word table (cn_en/dictionary: cyime_cn_en_<scheme>, before 12-04 cn_en/user_dict:
+    // en_dicts/cn_en_<scheme>); see PolicyTranslation.
     {
-      string mixed_dict;
-      mixed_table_ = engine_->schema()->config()->GetString("cn_en/user_dict", &mixed_dict) &&
-                     mixed_dict.rfind("en_dicts/cn_en_", 0) == 0;
+      string mixed_dict, mixed_user_dict;
+      const auto config = engine_->schema()->config();
+      mixed_table_ = (config->GetString("cn_en/dictionary", &mixed_dict) && mixed_dict.rfind("cyime_cn_en_", 0) == 0) ||
+                     (config->GetString("cn_en/user_dict", &mixed_user_dict) &&
+                      mixed_user_dict.rfind("en_dicts/cn_en_", 0) == 0);
     }
     // Merged keys (14 keys) correct neighbouring keys with a fixed key grid; see PolicyTranslation::Prepare.
     string merged_neighbors;
@@ -990,9 +1146,12 @@ class CandidatePolicy : public Filter {
     // one in third place, like 你老板我的小姨了吗 for 你看到我的消息了吗); a slip leaves a first candidate the model
     // finds unlikely. Without the option or the model file every edited reading is offered.
     string model;
+    // The full-pinyin scheme remains full pinyin with swapped-key correction switched off.
+    if (engine_->schema()->config()->IsMap("full_pinyin"))
+      engine_->schema()->config()->GetDouble("t9/context_weight", &phrase_context_weight_);
     // The pause prism's completions (TailCompletion) are weighed by the model too.
     if ((engine_->schema()->config()->GetDouble("t9/digit_edit_margin", &edit_margin_) || pause_gate_ ||
-         !omission_id_.empty()) &&
+         !omission_id_.empty() || phrase_context_weight_ > 0) &&
         engine_->schema()->config()->GetString("t9/ngram_model", &model) && !model.empty()) {
       const ResourceType type{"t9_ngram", "", ".lm"};
       the<ResourceResolver> resolver(Service::instance().CreateResourceResolver(type));
@@ -1103,12 +1262,20 @@ class CandidatePolicy : public Filter {
       completion_leads = [this](const an<Candidate>& word, const an<Candidate>& first) {
         return Likely(word->text(), first->text(), kCompletionMargin, pause_letters_ ? pause_sentence_start_ : false);
       };
+    PhraseContext context;
+    if (whole && !numeric && phrase_context_weight_ > 0 && edit_model_ &&
+        engine_->context()->get_property("cyime_aux").empty()) {
+      context = {edit_model_.get(), engine_->context()->get_property("cyime_left_context"), phrase_context_weight_};
+    }
     return New<PolicyTranslation>(source, input, numeric, omission,
                                   edits, idle && numeric ? pending_digit_edit : nullptr,
                                   whole || tail ? &particles_ : nullptr, tail ? comp.back().start : 0, short_letters,
                                   correction_lead_bias_, pause_kinds, pause_likely, letters ? letters->dict() : nullptr,
                                   merged_corrections_, omission_memory ? omission_memory->dict() : nullptr,
-                                  completion_leads, mixed_table_ && whole);
+                                  completion_leads, mixed_table_ && whole,
+                                  // 中英混输 off: only English and mixed words common in Chinese text (UncommonEnglish).
+                                  !english_weights.empty() && !engine_->context()->get_option("cyime_mixed_input"),
+                                  context);
   }
  private:
   Translator* Omission() {
@@ -1128,6 +1295,7 @@ class CandidatePolicy : public Filter {
   the<EditLookup> edits_;
   string edit_id_, omission_id_;
   std::shared_ptr<const T9NgramModel> edit_model_;
+  double phrase_context_weight_ = 0.0;
   double edit_margin_ = 0.0;
   // cyime_pause_correction/margin is set: a double pinyin scheme, whose pause readings are gated and sorted by kind.
   bool pause_gate_ = false;
@@ -1266,9 +1434,11 @@ void InitializeCandidatePolicy(const std::string& user_dir) {
   hidden.clear();
   std::string line;
   hidden_path = user_dir + "/cyime-hidden-candidates.txt";
+  LoadEnglishWeights(user_dir + "/cyime_english_weights.txt");
   std::ifstream preferences(hidden_path);
   while (std::getline(preferences, line)) if (!line.empty()) hidden.insert(line);
   Registry::instance().Register("cyime_candidate_policy", new Component<CandidatePolicy>());
+  cyime::RegisterMixedInput();
   pins::Initialize(user_dir);
 }
 

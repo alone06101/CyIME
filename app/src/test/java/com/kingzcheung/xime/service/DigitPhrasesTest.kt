@@ -39,6 +39,16 @@ class DigitPhrasesTest {
     }
 
     @Test
+    fun phoneFieldGetsOnlyPhrasesItCanHold() {
+        // 11-28：手机号框强制数字键盘，打 138 给手机号；同编码的邮箱框里收不下，不给。
+        val digitsOnly: (String) -> Boolean = { text -> text.all { it in '0'..'9' } }
+        val withEmail = phrases + DictEntry("me@example.com", "138")
+        assertEquals(listOf("13800138000"), DigitPhrases.matchingForField("138", withEmail, digitsOnly))
+        assertEquals(emptyList<String>(), DigitPhrases.matchingForField("13", withEmail, digitsOnly))
+        assertEquals(emptyList<String>(), DigitPhrases.matchingForField("1", listOf(DictEntry("me@example.com", "1")), digitsOnly))
+    }
+
+    @Test
     fun phraseSameAsDigitsIsSkipped() {
         assertEquals(emptyList<String>(), DigitPhrases.matching("110", listOf(DictEntry("110", "110"))))
     }
@@ -53,6 +63,46 @@ class DigitPhrasesTest {
             file.setLastModified(file.lastModified() + 2000)
             assertEquals(2, DigitPhrases.phrases(file).size)
             assertEquals(2, DigitPhrases.cachedPhrases().size)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun emptyPhoneFieldOffersNumbersWhateverTheCode() {
+        // 11-29 群友：手机号短语的编码是字母（sjh），手机号框一弹出就给，收不下的（带字母、带 @）不给。
+        val phone: (String) -> Boolean = { text -> text.all { it in '0'..'9' || it in "+ -()" } }
+        val table = listOf(
+            DictEntry("13800138000", "sjh"),
+            DictEntry("me@example.com", "yx"),
+            DictEntry("+86 139 0000 0000", "dh", 9),
+            DictEntry("我家 1号楼 12345", "dz"),
+        )
+        assertEquals(listOf("+86 139 0000 0000", "13800138000"), DigitPhrases.forEmptyField(table, phone))
+        assertEquals(listOf("13800138000"), DigitPhrases.forFieldCode("sjh", table, phone))
+        assertEquals(listOf("13800138000"), DigitPhrases.forFieldCode("SJH", table, phone))
+        assertEquals(emptyList<String>(), DigitPhrases.forFieldCode("sj", table, phone))
+        assertEquals(emptyList<String>(), DigitPhrases.forFieldCode("yx", table, phone))
+        assertEquals(emptyList<String>(), DigitPhrases.forFieldCode("", table, phone))
+    }
+
+    @Test
+    fun numberFieldsThatAskForAPhoneNumber() {
+        assertEquals(true, DigitPhrases.namesPhone("输入手机号码", null))
+        assertEquals(true, DigitPhrases.namesPhone(null, "com.coolapk.market:id/et_tel"))
+        assertEquals(true, DigitPhrases.namesPhone("Mobile number", null))
+        assertEquals(false, DigitPhrases.namesPhone("请输入验证码", "code_input"))
+        assertEquals(false, DigitPhrases.namesPhone("金额", "hotel_price"))
+        assertEquals(false, DigitPhrases.namesPhone(null, null))
+    }
+
+    @Test
+    fun fieldPhrasesKeepOnlyTextsWithEnoughDigits() {
+        val file = File.createTempFile("custom_phrase", ".txt")
+        try {
+            file.writeText("# Rime table\n13800138000\tsjh\n你好\tnihao\n110\tbj\nme@example.com\t1\n")
+            assertEquals(listOf(DictEntry("13800138000", "sjh")), DigitPhrases.fieldPhrases(file))
+            assertEquals(1, DigitPhrases.cachedFieldPhrases().size)
         } finally {
             file.delete()
         }

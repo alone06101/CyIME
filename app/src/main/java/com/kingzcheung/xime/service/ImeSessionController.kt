@@ -54,7 +54,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
     private var omissionJob: kotlinx.coroutines.Job? = null
     private var omissionRevision = 0L
     private val omissionPause = OmissionPause()
-    /** 上一帧九键编码属于哪个输入框和方案；只有同一个才能借上一帧的字母编码，见 [com.kingzcheung.xime.rime.t9RawPreedit]。 */
+    /** 旧帧归属随显示调用传入；编码回显已不再借用旧帧，见 [com.kingzcheung.xime.rime.t9RawPreedit]。 */
     private var t9PreeditOwner: Pair<Long, String>? = null
 
     /**
@@ -161,9 +161,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
         val isComposing: Boolean
         var t9CandidateActions: List<CandidateAction> = emptyList()
         if (isT9Schema) {
-            // T9 编码显示永不回退原始数字 input：preedit 缺失，或含未转换数字
-            //（合成切不出词时引擎把原始输入当编码回退，如全拼+简拼混合态）时，
-            // 保留上一帧字母编码，用户看到的编码必须是字母
+            // 显示当前帧的拼音；尚未转换的按键也保留，不能让新增或删除后仍挂着上一帧。
             val ui = service.uiState.value
             val owner = ui.inputSessionId to ui.currentSchemaId
             val previous = service.candidateState.value
@@ -216,9 +214,9 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                     mergedActions.add(1 + i, CandidateAction.glide(inj.snapshot.text, inj.glideInput!!))
                 }
             }
-            // 通讯录的人名、号码（不学习）：已经分段上屏了一部分时不给，免得只上屏名字丢了前面的字。
+            // 通讯录的人名（不学习）：已经分段上屏了一部分时不给，免得只上屏名字丢了前面的字。
             val contacts = if (service.t9PartialSegments.isNotEmpty()) emptyList() else t9PluginInjections.mapNotNull { inj ->
-                inj.contactName?.let { com.kingzcheung.xime.contacts.ContactItem(inj.snapshot.text, inj.snapshot.comment, it) }
+                inj.contactName?.let { com.kingzcheung.xime.contacts.ContactItem(inj.snapshot.text, inj.snapshot.comment) }
             }
             val rows = com.kingzcheung.xime.contacts.ContactCandidates.merge(
                 com.kingzcheung.xime.contacts.CandidateRows(mergedCands, mergedComments, mergedActions), contacts,
@@ -326,16 +324,19 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
         }
     }
 
-    /** 写读音后把输入框光标挪到读音里第 [caret] 个字后面（setComposingText 只能把光标放在两头）。 */
+    /** 写读音后把输入框光标挪到读音里第 [caret] 个字后面（setComposingText 只能把光标放在两头）；放进同一批编辑避免光标在末尾闪一下。 */
     private fun showInputBoxCompositionWithCaret(ic: android.view.inputmethod.InputConnection, text: String, caret: Int) {
         ic.beginBatchEdit()
-        val written = try { ic.setComposingText(text, 1) } finally { ic.endBatchEdit() }
-        if (!written) return
-        service.markInputBoxComposing(text)
-        val value = runCatching { ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) }.getOrNull() ?: return
-        if (value.startOffset < 0 || value.selectionStart != value.selectionEnd) return
-        val position = value.startOffset + value.selectionStart - (text.length - caret)
-        if (position >= 0 && ic.setSelection(position, position)) service.moveInlineCompositionCaret(caret)
+        try {
+            if (!ic.setComposingText(text, 1)) return
+            service.markInputBoxComposing(text)
+            val value = runCatching { ic.getExtractedText(android.view.inputmethod.ExtractedTextRequest(), 0) }.getOrNull() ?: return
+            if (value.startOffset < 0 || value.selectionStart != value.selectionEnd) return
+            val position = value.startOffset + value.selectionStart - (text.length - caret)
+            if (position >= 0 && ic.setSelection(position, position)) service.moveInlineCompositionCaret(caret)
+        } finally {
+            ic.endBatchEdit()
+        }
     }
 
     internal fun updateUIWithResult(
@@ -376,13 +377,8 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
         val displayComments: List<String>
         val isComposing: Boolean
         if (isT9Schema) {
-            // 同 applyComposition：T9 编码显示永不回退原始数字 input，
-            // preedit 缺失或含未转换数字时保留上一帧字母编码
-            val rawPreedit = when {
-                preeditText.isNotEmpty() && preeditText.none { it.isDigit() } -> preeditText
-                result.inputText.isEmpty() -> ""
-                else -> service.candidateState.value.preeditText
-            }
+            // 只用当前帧，退格或分词后不能把上一次的分隔符带回来。
+            val rawPreedit = if (result.inputText.isEmpty()) "" else preeditText.ifEmpty { result.inputText }
             val display = buildT9DisplayState(
                 service.t9PartialSegments.map { it.text }, rawPreedit, result.inputText, t9FilteredTexts, t9FilteredComments
             )
@@ -631,7 +627,7 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 add("zhuyin_simplified" to !traditional) // 注音也跟「繁体输出」：关时转简体。
             }
             add("_cyime_datetime_off" to !prefs.getBoolean(KeyboardInputPreferences.DATETIME_CANDIDATES_KEY, false))
-            add("emoji" to prefs.getBoolean(KeyboardInputPreferences.CANDIDATE_EMOJI_KEY, false))
+            add("emoji" to prefs.getBoolean(KeyboardInputPreferences.CANDIDATE_EMOJI_KEY, true))
             add("cyime_symbol_names" to prefs.getBoolean(KeyboardInputPreferences.SYMBOL_NAMES_KEY, true))
             add("cyime_chemical_formulas" to prefs.getBoolean(KeyboardInputPreferences.CHEMICAL_FORMULAS_KEY, false))
             add("cyime_greek_letters" to prefs.getBoolean(KeyboardInputPreferences.GREEK_LETTERS_KEY, false))
@@ -650,6 +646,10 @@ internal class ImeSessionController(private val service: XimeInputMethodService)
                 !(neighbor && com.kingzcheung.xime.settings.SpellingPatches.typo(service, com.kingzcheung.xime.settings.SpellingPatches.Typo.TRANSPOSITION)))
             add("_cyime_digit_omission_off" to
                 !com.kingzcheung.xime.settings.SpellingPatches.typo(service, com.kingzcheung.xime.settings.SpellingPatches.Typo.OMISSION))
+            // 九键打字时纠错（11-30，单独开关，默认关）：t9_pinyin 的 translator/cyime_merged_neighbor_option 读这个选项，
+            // 选项为真 = 开（和上面几个反过来，没写过时是关）。关着时引擎不查纠错，和没有这个功能一样快。
+            add("cyime_t9_typing_correction" to
+                prefs.getBoolean(KeyboardInputPreferences.T9_TYPING_CORRECTION_KEY, false))
             // 双拼停一下后的纠错跟同样三个开关走：少打一个键跟漏键纠错，同一个键多按一下跟多键纠错，两个键打反跟顺序纠错
             // （后两个在设置页里要先开邻键纠错）。
             add("_cyime_pause_omission_off" to

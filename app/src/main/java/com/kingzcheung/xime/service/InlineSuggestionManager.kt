@@ -54,9 +54,11 @@ internal object InlineSuggestionViews {
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun inflate(suggestion: InlineSuggestion, context: Context, size: Size) {
-        if (views[suggestion] != null) return
+        if (views.containsKey(suggestion)) return
+        // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
+        views[suggestion] = null
         suggestion.inflate(context, size, inflateExecutor) { contentView ->
-            views[suggestion] = contentView
+            if (views.containsKey(suggestion)) views[suggestion] = contentView
         }
     }
 

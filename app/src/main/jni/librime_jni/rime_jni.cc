@@ -11,13 +11,17 @@
 #include <rime/schema.h>
 #include <rime/config/config_data.h>
 #include <rime/context.h>
+#include <rime/key_event.h>
 #include <rime/candidate.h>
 #include <rime/menu.h>
+#include <rime/language.h>
 #include <rime/gear/translator_commons.h>
 #include <opencc/Config.hpp>
 #include <opencc/Converter.hpp>
+#include "candidate_learning.h"
 #include "candidate_policy.h"
 #include "candidate_pins.h"
+#include "portable_user_db.h"
 #include "jni_text.h"
 #include "pinyin_syllable_selection.h"
 #include "t9_processor.h"
@@ -237,6 +241,33 @@ public:
         return "";
     }
 
+    // A derived prism spelling constrains the selected key without changing
+    // Context::input(), English capitals, Shift or the user's dictionary keys.
+    bool processMarkedKey(int keycode, int mask) {
+        namespace exact = cyime::exact_letter;
+        if (keycode < (exact::kFlag | 'a') || keycode > (exact::kFlag | 'z'))
+            return rime->process_key(session_id_, keycode, mask);
+        const char letter = static_cast<char>(keycode & ~exact::kFlag);
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        auto* ctx = session ? session->context() : nullptr;
+        std::string pairs;
+        if (mask || !ctx || ctx->get_option("ascii_mode") || !session->schema() ||
+            !session->schema()->config()->GetString(exact::kAliases, &pairs))
+            return rime->process_key(session_id_, letter, mask);
+        const auto previous = ctx->get_property(exact::kProperty);
+        const auto pending = exact::Insert(previous, ctx->input(), ctx->caret_pos(), letter,
+                                           exact::Alias(pairs, letter));
+        if (pending.empty()) return rime->process_key(session_id_, letter, mask);
+        const auto original = ctx->input();
+        ctx->set_property(exact::kProperty, pending);
+        const bool processed = rime->process_key(session_id_, letter, mask);
+        // A processor can eat a key without inserting it. Do not leave a lock
+        // for a later tap of that same letter.
+        if (ctx->input() == original && ctx->get_property(exact::kProperty) == pending)
+            ctx->set_property(exact::kProperty, previous);
+        return processed;
+    }
+
     bool processKey(int keycode, int mask) {
         if (!rime || !session_id_) {
             LOGE("processKey: rime or session not available");
@@ -248,7 +279,7 @@ public:
         // rather than letting it compete until the new candidate batch exists.
         if (mask == 0 && ((keycode >= '2' && keycode <= '9') || keycode == 0xff08))
             rime::T9CancelSentenceScores();
-        bool result = rime->process_key(session_id_, keycode, mask);
+        bool result = processMarkedKey(keycode, mask);
         LOGD("processKey result: %d", result);
         return result;
     }
@@ -266,7 +297,7 @@ public:
         }
 
         ensureCandidateComments();
-        result.processed = rime->process_key(session_id_, keycode, mask);
+        result.processed = processMarkedKey(keycode, mask);
         readCurrentState(result);
         return result;
     }
@@ -281,6 +312,7 @@ public:
         if ((rime->get_option(session_id_, "_cyime_incognito") != 0) != incognito_) {
             rime->set_option(session_id_, "_cyime_incognito", incognito_ ? True : False);
         }
+        syncAuxAuto();  // 双拼辅助码自动识别的形码表：会话重建后补上（关着时只看一个空串）
     }
 
     void setIncognito(bool on) {
@@ -392,6 +424,96 @@ public:
         return rime && session_id_ && index >= 0 && rime->highlight_candidate(session_id_, index);
     }
 
+    // 辅助码条件（每行“输入位置\t允许的字”，或“^\t允许的字”= 候选首字）。由各端按自己的字表算好允许的字，
+    // 引擎只在造句、词、单字里查是否在集合中。空串 = 没有辅助码，引擎不做任何额外工作。
+    // 第一行“=\t当时的输入”：退格删过了条件所在的位置、或换了一段新的输入，引擎就不再用那条条件。
+    // 输入清空（上屏、清除）时这里把条件一起清掉。
+    // 去掉已经不成立的条件：输入短到够不着它的位置、或它前面的输入改了；“^”只在输入原样不变时成立。
+    // 输入空了或一条都不剩时返回空串。
+    static std::string PruneAuxSpec(const std::string& spec, const std::string& input) {
+        if (input.empty() || spec.compare(0, 2, "=\t") != 0) return {};
+        const size_t first_end = spec.find('\n');
+        if (first_end == std::string::npos) return {};
+        const std::string snapshot = spec.substr(2, first_end - 2);
+        std::string kept;
+        size_t at = first_end + 1;
+        while (at < spec.size()) {
+            size_t end = spec.find('\n', at);
+            if (end == std::string::npos) end = spec.size();
+            const std::string line = spec.substr(at, end - at);
+            at = end + 1;
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos || tab == 0) continue;
+            const std::string key = line.substr(0, tab);
+            bool holds;
+            if (key == "^") {
+                holds = input == snapshot;
+            } else {
+                if (key.size() > 6 || key.find_first_not_of("0123456789") != std::string::npos) continue;
+                const size_t offset = static_cast<size_t>(std::stoul(key));
+                holds = offset <= input.size() && offset <= snapshot.size() &&
+                        input.compare(0, offset, snapshot, 0, offset) == 0;
+            }
+            if (holds) kept += (kept.empty() ? "" : "\n") + line;
+        }
+        return kept.empty() ? std::string() : spec.substr(0, first_end + 1) + kept;
+    }
+
+    // 当前还成立的条件（不带“=”那行），键盘据此同步自己记的辅助码；没有时为空串。
+    std::string getAuxCode() {
+        if (!rime || !session_id_) return {};
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        if (!session || !session->context()) return {};
+        const std::string& spec = session->context()->get_property("cyime_aux");
+        const size_t first_end = spec.find('\n');
+        return first_end == std::string::npos ? std::string() : spec.substr(first_end + 1);
+    }
+
+    bool setAuxCode(const std::string& conditions) {
+        if (!rime || !session_id_) return false;
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        if (!session || !session->context()) return false;
+        auto ctx = session->context();
+        const std::string spec = conditions.empty() || ctx->input().empty() ? std::string()
+            : "=\t" + ctx->input() + "\n" + conditions;
+        if (aux_session_ != session_id_ || !aux_connection_.connected()) {
+            aux_connection_.disconnect();
+            aux_connection_ = ctx->update_notifier().connect([](rime::Context* c) {
+                const std::string& current = c->get_property("cyime_aux");
+                if (current.empty()) return;
+                const std::string pruned = PruneAuxSpec(current, c->input());
+                if (pruned != current) c->set_property("cyime_aux", pruned);
+            });
+            aux_session_ = session_id_;
+        }
+        if (ctx->get_property("cyime_aux") == spec) return false;
+        ctx->set_property("cyime_aux", spec);
+        if (ctx->input().empty()) return false;
+        ctx->RefreshNonConfirmedComposition();
+        return true;
+    }
+
+    // 双拼辅助码自动识别（开关默认关）：形码表（“码\t字”每行）放进上下文属性 cyime_aux_auto，引擎把最后一两个字母
+    // 也当成前一个字的形码再出一组候选。表只传一次，会话重建后按键时自动补上；关掉传空串。
+    void syncAuxAuto() {
+        if (aux_auto_table_.empty() && !aux_auto_dirty_) return;
+        if (!rime || !session_id_) return;
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        if (!session || !session->context()) return;
+        auto ctx = session->context();
+        const std::string& current = ctx->get_property("cyime_aux_auto");
+        if (current.size() != aux_auto_table_.size() || (aux_auto_dirty_ && current != aux_auto_table_))
+            ctx->set_property("cyime_aux_auto", aux_auto_table_);
+        aux_auto_dirty_ = false;
+    }
+
+    void setAuxAuto(std::string table) {
+        if (table == aux_auto_table_) return;
+        aux_auto_table_ = std::move(table);
+        aux_auto_dirty_ = true;
+        syncAuxAuto();
+    }
+
     bool saveClearUndo() {
         discardClearUndo();
         auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
@@ -430,7 +552,7 @@ public:
     // each exact syllable of the complete first candidate. Ambiguous mappings
     // must leave the live composition untouched.
     std::vector<std::string> sentenceEditSnapshot() {
-        if (!rime || !session_id_ || rime::T9ProcessorRequire()) return {};
+        if (!rime || !session_id_) return {};
         auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
         if (!session || !session->context()) return {};
         auto ctx = session->context();
@@ -443,6 +565,13 @@ public:
         if (composition.GetConfirmedPosition() != 0 && candidate->type() != "cyime_sentence_edit") return {};
         auto phrase = rime::As<rime::Phrase>(rime::Candidate::GetGenuineCandidate(candidate));
         if (!phrase || !phrase->is_exact_match() || phrase->text() != candidate->text()) return {};
+        const auto* t9 = rime::T9ProcessorRequire();
+        const auto* dict = t9 ? t9->SentenceDictionary(session->engine(), ctx->input()) : nullptr;
+        if (t9 && (!dict || !dict->loaded() || !phrase->language() ||
+                   phrase->language()->name() != dict->name() || candidate->comment().empty() ||
+                   segment.selected_index != 0 || ctx->caret_pos() != ctx->input().size() ||
+                   ctx->get_option("traditionalization") || ctx->get_option("ascii_mode") ||
+                   !ctx->get_property("cyime_aux").empty())) return {};
         const auto& text = phrase->text();
         size_t characters = 0;
         for (size_t i = 0; i < text.size();) {
@@ -461,15 +590,74 @@ public:
         for (size_t i = 0; i < characters; ++i) {
             const auto next = spans.NextStop(offset);
             if (next <= offset || next > ctx->input().size()) return {};
+            if (t9) {
+                // The span, dictionary reading and physical keys must agree.
+                // Neither a comment nor a completion proves the boundaries.
+                const auto reading = dict->primary_table()->GetSyllableById(phrase->code()[i]);
+                const auto digits = rime::T9PinyinMap::Instance().PinyinToDigitCode(reading);
+                if (!digits || *digits != ctx->input().substr(offset, next - offset)) return {};
+            }
             result.push_back(std::to_string(next));
             offset = next;
         }
         return result;
     }
 
+    // Called only for a confirmed local edit, before the menu is consumed.
+    std::vector<std::string> editedReadings() {
+        if (!rime || !session_id_) return {};
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        if (!session || !session->schema() || !session->context()) return {};
+        auto* ctx = session->context();
+        if (ctx->get_option("_cyime_incognito") || ctx->composition().size() != 1) return {};
+        const auto& segment = ctx->composition().back();
+        if (!segment.menu || segment.start != 0 || segment.end != ctx->input().size()) return {};
+        auto candidate = segment.menu->GetCandidateAt(0);
+        if (!candidate || candidate->type() != "cyime_sentence_edit") return {};
+        auto phrase = rime::As<rime::Phrase>(candidate);
+        auto* component = rime::Dictionary::Require("dictionary");
+        if (!phrase || !phrase->language() || !component) return {};
+        rime::the<rime::Dictionary> dict(component->Create(rime::Ticket(session->schema(), "translator")));
+        if (!dict || !dict->Load() || !dict->primary_table() || dict->name() != phrase->language()->name()) return {};
+        std::vector<std::string> result{phrase->text()};
+        for (const auto id : phrase->code()) result.push_back(dict->primary_table()->GetSyllableById(id));
+        return result;
+    }
+
+    // Read single characters with the exact syllable ID of the original word.
+    // Look up and revalidate against the very same live table on confirmation.
+    std::vector<std::string> t9SentenceCharacters(const std::vector<std::string>& snapshot,
+            const std::string& code, size_t begin, size_t end) {
+        if (snapshot.size() < 5 || begin >= snapshot.size() - 3 || end != begin + 1) return {};
+        const auto start = std::stoul(snapshot[begin + 2]);
+        if (snapshot[0].substr(start, std::stoul(snapshot[end + 2]) - start) != code) return {};
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        auto t9 = rime::T9ProcessorRequire();
+        const auto* dict = session && t9 ? t9->SentenceDictionary(session->engine(), snapshot[0]) : nullptr;
+        if (!dict || !dict->loaded()) return {};
+        auto candidate = session->context()->composition().back().menu->GetCandidateAt(0);
+        auto phrase = rime::As<rime::Phrase>(rime::Candidate::GetGenuineCandidate(candidate));
+        if (!phrase || begin >= phrase->code().size()) return {};
+        const auto& table = dict->primary_table();
+        auto words = table->QueryWords(phrase->code()[begin]);
+        std::vector<std::string> result;
+        for (; !words.exhausted() && result.size() < 500; words.Next()) {
+            const auto* entry = words.entry();
+            if (!entry) continue;
+            const auto text = table->GetEntryText(*entry);
+            if (text.size() == 3 && text >= "\xe4\xb8\x80" && text <= "\xe9\xbf\xbf")
+                result.push_back(std::to_string(code.size()) + "\t" + text);
+        }
+        return result;
+    }
+
     std::vector<std::string> sentenceEditCandidates(const std::string& code, const std::vector<int>& selections,
                                                     int originalBegin, int originalEnd) {
-        if (!rime || !session_id_ || code.empty() || rime::T9ProcessorRequire()) return {};
+        if (!rime || !session_id_ || code.empty()) return {};
+        if (rime::T9ProcessorRequire()) {
+            if (originalBegin < 0 || originalEnd <= originalBegin || !selections.empty()) return {};
+            return t9SentenceCharacters(sentenceEditSnapshot(), code, originalBegin, originalEnd);
+        }
         auto source = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
         if (!source || !source->context()) return {};
         const auto schema = getCurrentSchema();
@@ -483,6 +671,8 @@ public:
         auto ctx = isolated->context();
         for (const auto& option : source->context()->options()) ctx->set_option(option.first, option.second);
         for (const auto& property : source->context()->properties()) ctx->set_property(property.first, property.second);
+        ctx->set_property("cyime_aux", "");  // 辅助码按主会话的输入位置记，隔离会话不用
+        ctx->set_property("cyime_aux_auto", "");
         ctx->set_property(cyime::pinyin_selection::kProperty, "");
         ctx->set_property(cyime::pinyin_selection::kAppliedProperty, "");
         ctx->set_property(cyime::pinyin_selection::kAllowAbbreviationProperty, "1");
@@ -607,6 +797,28 @@ public:
         if (!original || !original->language()) return false;
         const size_t start = std::stoul(snapshot[begin + 2]);
         const size_t finish = std::stoul(snapshot[end + 2]);
+        if (rime::T9ProcessorRequire()) {
+            if (code.empty() || lengths != std::vector<int>{static_cast<int>(code.size()), 1} ||
+                selections != std::vector<int>{0} || replacement.size() != 3) return false;
+            const auto words = t9SentenceCharacters(snapshot, code, begin, end);
+            const auto record = std::to_string(code.size()) + "\t" + replacement;
+            if (std::find(words.begin(), words.end(), record) == words.end()) return false;
+
+            // Same keys and same syllable IDs. Keep both sides verbatim. Never
+            // select the prefix: re-decoding the rest can turn 民共和国 into 您共和国.
+            auto& segment = ctx->composition().back();
+            auto entry = rime::New<rime::DictEntry>(original->entry());
+            entry->text.replace(begin * 3, 3, replacement);
+            entry->comment = segment.menu->GetCandidateAt(0)->comment();
+            auto revised = rime::New<rime::Phrase>(original->language(), "cyime_sentence_edit", 0, input.size(), entry);
+            revised->set_syllabifier(rime::New<SentenceEditSyllabifier>(original->spans()));
+            auto menu = rime::New<rime::Menu>();
+            menu->AddTranslation(rime::New<rime::UniqueTranslation>(revised));
+            menu->Prepare(1);
+            if (!menu->candidate_count()) return false;
+            segment.menu = std::move(menu);
+            return true;
+        }
         if (code.empty()) {
             const auto next = input.substr(0, start) + input.substr(finish);
             if (next.empty()) {
@@ -647,6 +859,8 @@ public:
         auto local = isolated->context();
         for (const auto& option : ctx->options()) local->set_option(option.first, option.second);
         for (const auto& property : ctx->properties()) local->set_property(property.first, property.second);
+        local->set_property("cyime_aux", "");  // 辅助码按主会话的输入位置记，隔离会话不用
+        local->set_property("cyime_aux_auto", "");
         if (lengths.empty() || lengths.size() % 2 != 0) return false;
         rime::DictEntry middle = original->entry();
         middle.text.clear();
@@ -746,6 +960,36 @@ public:
 
     // A transient session keeps preview edits and candidate generation out of the live session.
     // T9 uses a process-global active processor; do not create another session while it is active.
+    // A cancelled press can restore raw input only from an unselected, unpaged spelling.
+    bool canSpeculatePinyinKey(int keycode) {
+        auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
+        if (!session || !session->context() || !session->schema()) return false;
+        auto ctx = session->context();
+        const auto& composition = ctx->composition();
+        if (ctx->caret_pos() != ctx->input().size() || composition.GetConfirmedPosition() != 0) return false;
+        for (const auto& segment : composition) {
+            if (segment.selected_index != 0 || segment.HasTag("paging")) return false;
+        }
+        // A Rime binding can move the highlight or submit text without appending to input.
+        // Retain the list identity so that switching schemas or replacing the config refreshes this cache.
+        const auto bindings = session->schema()->config()->GetList("key_binder/bindings");
+        if (bindings != speculation_bindings_) {
+            speculation_bindings_ = bindings;
+            speculation_bound_keys_.clear();
+            if (bindings) {
+                for (const auto& entry : *bindings) {
+                    const auto map = rime::As<rime::ConfigMap>(entry);
+                    const auto accept = map ? map->GetValue("accept") : nullptr;
+                    rime::KeyEvent key;
+                    if (accept && key.Parse(accept->str()) && key.modifier() == 0) {
+                        speculation_bound_keys_.insert(key.keycode());
+                    }
+                }
+            }
+        }
+        return speculation_bound_keys_.count(keycode) == 0;
+    }
+
     std::vector<std::string> pinyinEditSnapshot() {
         auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
         if (!session || !session->context()) return {};
@@ -841,6 +1085,8 @@ public:
         auto ctx = isolated->context();
         for (const auto& option : original->options()) ctx->set_option(option.first, option.second);
         for (const auto& property : original->properties()) ctx->set_property(property.first, property.second);
+        ctx->set_property("cyime_aux", "");  // 辅助码按主会话的输入位置记，隔离会话不用
+        ctx->set_property("cyime_aux_auto", "");
         ctx->set_input(input);
         auto composition = original->composition();
         ctx->set_composition(std::move(composition));
@@ -1138,7 +1384,7 @@ public:
     
     // 长按删除 = 忘掉这条候选的学习记录：用户词库里删掉它的记录（次数和权重都不留），
     // 词库里本来就有的词回到原来的位置，自造词消失；以后再选它从头学起。
-    // 拼出来的整句没有自己的记录，改为忘掉句里学过的词。所有方案一致，不再屏蔽文字。
+    // 整句按文字和完整读音忘掉，保留单独选过的组成词。所有方案一致，不再屏蔽文字。
     // 返回 0 失败、1 已忘掉（词还在候选里）、2 没有学习记录（排序不变）、3 已忘掉且不再出现（自造词）。
     // Developer tool: takes back what automated typing taught the user dictionary of the current schema
     // (rows "text<TAB>commits"); returns the number of commits taken back, or -1.
@@ -1154,6 +1400,10 @@ public:
         rime::the<rime::UserDictionary> userDictionary(userDictionaries->Create(ticket));
         if (!dictionary || !userDictionary || !dictionary->Load() || !userDictionary->Load() ||
             userDictionary->readonly()) return -1;
+        // A just-accepted script candidate can still be in the shared DB's
+        // write batch. Unlearn scans persisted entries, so flush that batch
+        // before looking up the word, without waiting for the next key.
+        userDictionary->CommitPendingTransaction();
         int taken = 0;
         size_t start = 0;
         while (start < rows.size()) {
@@ -1165,7 +1415,6 @@ public:
             if (tab == std::string::npos) continue;
             const int n = std::atoi(line.c_str() + tab + 1);
             const int got = userDictionary->Unlearn(line.substr(0, tab), n);
-            LOGE("unlearn %s: %d of %d", line.substr(0, tab).c_str(), got, n);
             taken += got;
         }
         if (auto* context = session->context()) context->RefreshNonConfirmedComposition();
@@ -1243,12 +1492,13 @@ public:
         const auto pageSize = std::max(1, session->schema()->page_size());
         const size_t nativeIndex = global ? static_cast<size_t>(index) : seg.selected_index / pageSize * pageSize + index;
         const auto shown = seg.menu->GetCandidateAt(nativeIndex);
-        if (!shown) return 0;
+        if (!shown || shown->text().empty()) return 0;
         const std::string text = shown->text();
         const std::string code = cyime::pins::ActiveCode(context);
         const bool pinned = !code.empty() && cyime::pins::IsPinned(code, text);
         const int result = forgetLearning(index, global);
-        if (!pinned || !cyime::pins::UnpinCode(code, text)) return result;
+        if (!pinned || result == 0) return result;
+        if (!cyime::pins::UnpinCode(code, text)) return 0;
         context->RefreshNonConfirmedComposition();
         return stillOffered(context, text) ? 1 : 3;
     }
@@ -1267,13 +1517,26 @@ public:
         auto candidate = segment.menu->GetCandidateAt(nativeIndex);
         if (!candidate) return 0;
         auto genuine = rime::Candidate::GetGenuineCandidate(candidate);
-        auto phrase = rime::As<rime::Phrase>(genuine);
-        if (!phrase) return 2;  // symbols, dates and other generated candidates learn nothing
-        auto sentence = rime::As<rime::Sentence>(genuine);
+        if (!genuine) return 0;
+        const auto phrase = rime::As<rime::Phrase>(genuine);
+        const auto sentence = rime::As<rime::Sentence>(genuine);
+        // A positive count on a *part* is not evidence of a learned sentence.
         const bool learned = sentence ?
-            std::any_of(sentence->components().begin(), sentence->components().end(),
-                        [](const rime::DictEntry& e) { return e.commit_count > 0; }) :
-            phrase->entry().commit_count > 0;
+            sentence->size() == 1 && sentence->components().front().commit_count > 0 :
+            phrase && phrase->entry().commit_count > 0;
+        rime::DictEntry rebuilt;
+        if (!phrase) {
+            // Mirror T9Processor::QueryRimeConsumedDigits when a Lua filter
+            // reconstructed a phrase. Never infer a syllable from the digits.
+            const auto* t9 = rime::T9ProcessorRequire();
+            if (!t9 || genuine->text() != candidate->text()) return 2;
+            const auto reading = rime::NormalizePinyinComment(genuine->comment());
+            if (reading.empty()) return 2;
+            const auto code = t9->FindPhraseCode(genuine->text(), reading);
+            if (code.empty()) return 2;
+            rebuilt.text = genuine->text();
+            rebuilt.code.assign(code.begin(), code.end());
+        }
         // The same user dictionary the translator learns into (shared through the component pool).
         // Its records are erased, so picking the word again learns from the start. Records that are not
         // there are left alone: nothing is written for a word never learned (a deletion mark would make
@@ -1286,21 +1549,28 @@ public:
         const std::string text = candidate->text();
         // CyLM (九键长句) learns every commit too: without this the forgotten sentence came back first from CyLM's
         // learned layer even after the user dictionary forgot it, since its components then had no commits.
-        const bool cylmForgot = rime::T9CylmForget(text, 300) > 0;
+        const int cylmForgot = rime::T9CylmForget(text, 300);
+        if (cylmForgot < 0) return 0;  // Busy: leave Rime and pins intact for a retry.
         bool forgotten = false;
         if (dictionary && userDictionary && dictionary->Load() && userDictionary->Load() &&
             !userDictionary->readonly()) {
             userDictionary->Attach(dictionary->primary_table(), dictionary->prism());
-            forgotten = forgetWords(userDictionary.get(), genuine);
+            // Fetch/Erase must see the previous commit, including a pending
+            // write batch shared with the translator (as in unlearn above).
+            userDictionary->CommitPendingTransaction();
+            forgotten = phrase ? cyime::learning::ForgetPhrase(*userDictionary, *dictionary, *phrase)
+                               : userDictionary->Forget(rebuilt);
             // Committing a phrase also credits each of its words (records without commits of their own).
             // Those rank the words up and build the same sentence again in its place, so the forget looked
             // like it did nothing (11-02: 妁双侧 came back after forgetting it). Forget them as well.
-            for (int round = 0; forgotten && round < 2; ++round) {
+            if (forgotten && phrase && !sentence && !phrase->code().empty()) {
                 context->RefreshNonConfirmedComposition();
-                const auto& menu = context->composition().empty() ? nullptr : context->composition().back().menu;
+                const auto menu = context->composition().empty() ? nullptr : context->composition().back().menu;
                 const auto again = menu ? menu->GetCandidateAt(nativeIndex) : nullptr;
-                if (!again || again->text() != text ||
-                    !forgetWords(userDictionary.get(), rime::Candidate::GetGenuineCandidate(again))) break;
+                const auto split = again && again->text() == text ?
+                    rime::As<rime::Sentence>(rime::Candidate::GetGenuineCandidate(again)) : nullptr;
+                if (split && split->text() == phrase->text() && split->code() == phrase->code())
+                    cyime::learning::ForgetCredits(*userDictionary, *dictionary, *split);
             }
         }
         if (forgotten) {
@@ -1340,10 +1610,14 @@ public:
         return cyime::pins::IsPinned(code, text) ? 1 : 0;
     }
 
+    static std::string SessionSchemaId(rime::Session* session) {
+        return session && session->schema() ? session->schema()->schema_id() : std::string();
+    }
+
     bool setCandidatePinned(const std::string& text, bool pinned) {
         if (!rime || !session_id_ || text.empty()) return false;
         auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
-        return session && cyime::pins::SetPinned(session->context(), text, pinned);
+        return session && cyime::pins::SetPinned(session->context(), text, pinned, SessionSchemaId(session.get()));
     }
 
     // 长按卡片：{固定状态（-1 不能固定、0 没固定、1 已固定）, 固定在第几位（0 排第一）, 现在排第几（0 没找到）}。
@@ -1360,20 +1634,7 @@ public:
     bool setCandidatePinnedAt(const std::string& text, int place) {
         if (!rime || !session_id_ || text.empty()) return false;
         auto session = rime::Service::instance().GetSession(static_cast<rime::SessionId>(session_id_));
-        return session && cyime::pins::SetPinnedAt(session->context(), text, place);
-    }
-
-    // Erases the user dictionary records of the words `candidate` is made of (its own entry, or a
-    // sentence's components), including the credit records a committed phrase leaves for its words.
-    static bool forgetWords(rime::UserDictionary* userDictionary, const rime::an<rime::Candidate>& candidate) {
-        bool forgotten = false;
-        if (auto sentence = rime::As<rime::Sentence>(candidate)) {
-            for (const auto& component : sentence->components())
-                forgotten = userDictionary->Forget(component) || forgotten;
-        } else if (auto phrase = rime::As<rime::Phrase>(candidate)) {
-            forgotten = userDictionary->Forget(phrase->entry());
-        }
-        return forgotten;
+        return session && cyime::pins::SetPinnedAt(session->context(), text, place, SessionSchemaId(session.get()));
     }
 
     // Whether `text` is still a candidate of the refreshed menu: a dictionary word stays, a self-made word is gone.
@@ -2017,6 +2278,12 @@ private:
     std::optional<ClearUndo> clear_undo_;
     RimeApi* rime;
     RimeSessionId session_id_ = 0;
+    RimeSessionId aux_session_ = 0;          // 辅助码：清空输入时清条件的回调接在哪个会话上
+    rime::connection aux_connection_;
+    std::string aux_auto_table_;             // 双拼辅助码自动识别的形码表（开关关着时为空）
+    bool aux_auto_dirty_ = false;
+    rime::an<rime::ConfigList> speculation_bindings_;
+    std::set<int> speculation_bound_keys_;
     std::string schema_before_maintenance_;
     bool incognito_ = false;
     std::string user_data_dir_;
@@ -2101,8 +2368,9 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativePrefetchFile(
     std::vector<unsigned char> resident(pages, 0);
     const bool known = map != MAP_FAILED && mincore(map, size, resident.data()) == 0;
     if (map != MAP_FAILED) munmap(map, size);
-    // The kernel caps one WILLNEED request at its readahead window, so a long range goes in pieces.
-    static constexpr size_t kChunk = 2 << 20;
+    // WILLNEED may silently truncate a range. On SM-S9180 a 2 MiB stride left
+    // every other MiB cold even 250 ms later. Keep each hint within 128 KiB.
+    static constexpr size_t kChunk = 128 << 10;
     auto willneed = [fd](size_t offset, size_t length) {
         for (size_t at = offset; at < offset + length; at += kChunk)
             posix_fadvise(fd, static_cast<off_t>(at), static_cast<off_t>(std::min(kChunk, offset + length - at)),
@@ -2146,6 +2414,17 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeReleaseT9ModelPages(
     T9NgramModel::ReleaseResidentPages();
 }
 
+// 设置里装上、换档或删掉词组模型以后：忘掉已打开的模型和解析过的路径，重开会话时按现在的文件加载（2026-11-27）。
+JNIEXPORT void JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeForgetT9Models(
+    JNIEnv* env,
+    jobject thiz
+) {
+    (void)env;
+    (void)thiz;
+    T9NgramModel::ForgetOpened();
+}
+
 // 抽查文件有多少页在内存里：每 stride 页查一页，返回 0~1，打不开返回 -1。
 JNIEXPORT jfloat JNICALL
 Java_com_kingzcheung_xime_rime_RimeEngine_nativeResidentFraction(
@@ -2167,17 +2446,20 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeResidentFraction(
     void* map = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (map == MAP_FAILED) return -1;
+    // mincore returns one byte per page without faulting the file into RAM.
+    // A full model check needs one syscall, not tens of thousands of them.
+    const size_t pages = (size + page - 1) / page;
+    std::vector<unsigned char> state(pages);
+    const bool ok = mincore(map, size, state.data()) == 0;
+    munmap(map, size);
+    if (!ok) return -1;
     const size_t step = static_cast<size_t>(std::max(1, static_cast<int>(stride)));
     size_t sampled = 0, resident = 0;
-    bool ok = true;
-    for (size_t at = 0; at < size; at += step * page) {
-        unsigned char v = 0;
-        if (mincore(static_cast<char*>(map) + at, 1, &v) != 0) { ok = false; break; }
+    for (size_t i = 0; i < pages; i += step) {
         ++sampled;
-        resident += v & 1;
+        resident += state[i] & 1;
     }
-    munmap(map, size);
-    return ok && sampled ? static_cast<jfloat>(resident) / static_cast<jfloat>(sampled) : -1;
+    return static_cast<jfloat>(resident) / static_cast<jfloat>(sampled);
 }
 
 // 初始化 Rime 引擎
@@ -2386,9 +2668,39 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeHighlightCandidate(JNIEnv*, jobj
     return Rime::Instance().highlightCandidate(index) ? JNI_TRUE : JNI_FALSE;
 }
 
-JNIEXPORT jobjectArray JNICALL
-Java_com_kingzcheung_xime_rime_RimeEngine_nativeSentenceEditSnapshot(JNIEnv* env, jobject) {
-    const auto values = Rime::Instance().sentenceEditSnapshot();
+// 用字节数组传 UTF-8，避免 GetStringUTFChars 的“改良 UTF-8”把扩展区汉字拆成代理对。
+JNIEXPORT jboolean JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeSetAuxCode(JNIEnv* env, jobject, jbyteArray spec) {
+    std::string value;
+    if (spec) {
+        const jsize length = env->GetArrayLength(spec);
+        value.resize(static_cast<size_t>(length));
+        if (length > 0) env->GetByteArrayRegion(spec, 0, length, reinterpret_cast<jbyte*>(&value[0]));
+    }
+    return Rime::Instance().setAuxCode(value) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeSetAuxAuto(JNIEnv* env, jobject, jbyteArray table) {
+    std::string value;
+    if (table) {
+        const jsize length = env->GetArrayLength(table);
+        value.resize(static_cast<size_t>(length));
+        if (length > 0) env->GetByteArrayRegion(table, 0, length, reinterpret_cast<jbyte*>(&value[0]));
+    }
+    Rime::Instance().setAuxAuto(std::move(value));
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeGetAuxCode(JNIEnv* env, jobject) {
+    const std::string value = Rime::Instance().getAuxCode();
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(value.size()));
+    if (out && !value.empty())
+        env->SetByteArrayRegion(out, 0, static_cast<jsize>(value.size()), reinterpret_cast<const jbyte*>(value.data()));
+    return out;
+}
+
+static jobjectArray EditStrings(JNIEnv* env, const std::vector<std::string>& values) {
     jclass stringClass = env->FindClass("java/lang/String");
     auto result = env->NewObjectArray(values.size(), stringClass, nullptr);
     for (size_t i = 0; i < values.size(); ++i) {
@@ -2398,6 +2710,16 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeSentenceEditSnapshot(JNIEnv* env
     }
     env->DeleteLocalRef(stringClass);
     return result;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeSentenceEditSnapshot(JNIEnv* env, jobject) {
+    return EditStrings(env, Rime::Instance().sentenceEditSnapshot());
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeEditedReadings(JNIEnv* env, jobject) {
+    return EditStrings(env, Rime::Instance().editedReadings());
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -2444,6 +2766,11 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeApplySentenceEdit(JNIEnv* env, j
     if (rawCode) env->ReleaseStringUTFChars(code, rawCode);
     if (rawReplacement) env->ReleaseStringUTFChars(replacement, rawReplacement);
     return success ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeCanSpeculatePinyinKey(JNIEnv*, jobject, jint keycode) {
+    return Rime::Instance().canSpeculatePinyinKey(keycode) ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT jobjectArray JNICALL
@@ -2866,14 +3193,14 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeUnpinCode(JNIEnv* env, jobject, 
     return cyime::pins::UnpinCode(CandidateUtf8(env, code), CandidateUtf8(env, text)) ? JNI_TRUE : JNI_FALSE;
 }
 
-// 所有固定，一条一行："编码<TAB>词<TAB>第几位（0 排第一）"。
+// 所有固定，一条一行："编码<TAB>词<TAB>第几位（0 排第一）<TAB>方案（旧固定为空）"。
 JNIEXPORT jobjectArray JNICALL
 Java_com_kingzcheung_xime_rime_RimeEngine_nativeListPins(JNIEnv* env, jobject) {
     const auto pins = cyime::pins::All();
     auto strings = env->FindClass("java/lang/String");
     auto result = env->NewObjectArray(pins.size(), strings, nullptr);
     for (size_t i = 0; i < pins.size(); ++i) {
-        auto line = CandidateString(env, pins[i].code + "\t" + pins[i].text + "\t" + std::to_string(pins[i].place));
+        auto line = CandidateString(env, pins[i].code + "\t" + pins[i].text + "\t" + std::to_string(pins[i].place) + "\t" + pins[i].schema);
         env->SetObjectArrayElement(result, i, line);
         env->DeleteLocalRef(line);
     }
@@ -3800,6 +4127,35 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9Memorize(
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_kingzcheung_xime_settings_PortableUserDbBridge_merge(
+    JNIEnv* env, jobject, jstring root, jstring local, jstring snapshot) {
+    try {
+        auto text = CandidateUtf8(env, snapshot);
+        auto dir = CandidateUtf8(env, root);
+        auto name = CandidateUtf8(env, local);
+        if (env->ExceptionCheck() || dir.empty() || name.empty() || text.empty()) return JNI_FALSE;
+        return cyime::portable::Merge(dir, name, text) ? JNI_TRUE : JNI_FALSE;
+    } catch (...) { return JNI_FALSE; }
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_com_kingzcheung_xime_settings_PortableUserDbBridge_read(
+    JNIEnv* env, jobject, jstring root, jstring local, jstring wire, jint limit) {
+    try {
+        std::string text;
+        auto dir = CandidateUtf8(env, root);
+        auto name = CandidateUtf8(env, local);
+        auto target = CandidateUtf8(env, wire);
+        if (env->ExceptionCheck() || dir.empty() || name.empty() || target.empty() || limit <= 0 ||
+            !cyime::portable::Read(dir, name, target, static_cast<size_t>(limit), &text)) return nullptr;
+        auto bytes = env->NewByteArray(static_cast<jsize>(text.size()));
+        if (bytes) env->SetByteArrayRegion(bytes, 0, static_cast<jsize>(text.size()),
+                                           reinterpret_cast<const jbyte*>(text.data()));
+        return bytes;
+    } catch (...) { return nullptr; }
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_kingzcheung_xime_rime_RimeEngine_nativeExportUserDict(JNIEnv* env, jobject, jstring file) {
     const char* text = env->GetStringUTFChars(file, nullptr);
     const std::string copy(text ? text : "");
@@ -3921,6 +4277,20 @@ Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9GetRemainingDigits(
     if (!proc) return env->NewStringUTF("");
     std::string digits = proc->GetRemainingDigits();
     return env->NewStringUTF(digits.c_str());
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_kingzcheung_xime_rime_RimeEngine_nativeT9ManualSeparators(JNIEnv* env, jobject) {
+    const auto* proc = rime::T9ProcessorRequire();
+    if (!proc) return nullptr;
+    const auto positions = proc->ManualSeparatorPositions();
+    if (positions.empty()) return nullptr;
+    const auto size = static_cast<jsize>(positions.size());
+    auto result = env->NewIntArray(size);
+    if (!result) return nullptr;
+    const std::vector<jint> values(positions.begin(), positions.end());
+    env->SetIntArrayRegion(result, 0, size, values.data());
+    return result;
 }
 
 // 获取左侧面板状态（格式：STATE;PINYIN;DIGIT_LEN;SEL_DIGITS;PANEL_DIGITS;LEFT_LOCKED）

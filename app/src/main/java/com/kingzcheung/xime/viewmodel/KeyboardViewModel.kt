@@ -85,6 +85,8 @@ data class KeyboardUiState(
     val isSttEnabled: Boolean = true,
     val toolbarButtons: List<String> = ToolbarButton.DEFAULT_VISIBLE.map { it.id },
     val menuButtons: List<String> = ToolbarButton.DEFAULT_MENU.map { it.id },
+    /** 键盘下方那排按钮；开关关着时为空。显示不出来（[bottomRowDp] 为 0）时这些按钮放进菜单。 */
+    val bottomButtons: List<String> = emptyList(),
     /** 已启用插件声明的工具栏按钮（候选池），渲染时与内置按钮合并。 */
     val toolbarPluginButtons: List<ToolbarButtonItem.Plugin> = emptyList(),
     val isCalculatorMode: Boolean = false,
@@ -119,6 +121,8 @@ data class KeyboardUiState(
     val toolPanelVisible: Boolean = false,
     val toolPanelInputFocused: Boolean = false,
     val clipboardSearchVisible: Boolean = false,
+    /** The search bar searches emoji instead of the clipboard (see InputUIState.emojiSearch). */
+    val emojiSearch: Boolean = false,
     /** Height of the clipboard results above the search bar: the board's pulled-up height minus keyboard and bar. */
     val clipboardSearchResultsHeight: Int = 0,
     /** Search bar on one row and results without their category row (short screens). */
@@ -127,6 +131,8 @@ data class KeyboardUiState(
     val toolPanelCompact: Boolean = false,
     /** 拼音位置选「整行」时键盘在候选栏上面多出来的那一行（dp），见 preeditStripRowDp；没有时 0。 */
     val preeditStripDp: Int = 0,
+    /** 底部按钮与留白共用的整行高度（dp），不显示按钮时为 0。 */
+    val bottomRowDp: Int = 0,
     val toolPanelPluginId: String = "",
     val toolPanelTitle: String = "",
     val toolPanelPrefillText: String = "",
@@ -825,6 +831,9 @@ class KeyboardViewModel(application: Application) : AndroidViewModel(application
     fun addPinnedText(text: String, code: String = "", groupId: String? = null) {
         clipboardManager.addPinnedText(text, code, groupId)
     }
+
+    internal suspend fun savePinnedText(text: String, code: String, groupId: String?) =
+        clipboardManager.savePinnedText(text, code, groupId)
 
     fun updateClipboardItem(id: Long, text: String, code: String? = null): Boolean =
         clipboardManager.updateClipboardItem(id, text, code)

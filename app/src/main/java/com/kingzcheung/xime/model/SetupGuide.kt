@@ -92,7 +92,7 @@ object SetupGuide {
         }
         val doublePinyins = DoublePinyinScheme.BUILTINS + runCatching { DoublePinyinSchemes.load(context) }.getOrDefault(emptyList())
         // 自己下载过九键词组模型（不是安装包带的那份）也算在用九键。
-        val t9Download = listOf(CandidateModelCatalog.NGRAM, CandidateModelCatalog.NGRAM_SMALL).any { id ->
+        val t9Download = CandidateModelCatalog.NGRAM_TIERS.any { id ->
             ModelManager.getModel(id)?.versions?.any { hasDownloadedModelFiles(ModelStorage.getModelDir(context, id), it) } == true
         }
         val keys = KeyboardInputPreferences.read(context)
@@ -323,7 +323,8 @@ object SetupGuide {
         val to = if (wanted.glide != from.glide && wanted.glide != GlideChoice.OFF &&
             glideLock(KeyboardInputPreferences.read(app)) != null) wanted.copy(glide = from.glide) else wanted
         if (to.glide != from.glide)
-            KeyboardInputPreferences.read(app).copy(glideTyping = to.glide.english, chineseGlideTyping = to.glide.chinese).save(app)
+            KeyboardInputPreferences.read(app).let { it.copy(glideTyping = to.glide.english, chineseGlideTyping = to.glide.chinese,
+                keyboardHandwriting = it.keyboardHandwriting && to.glide == GlideChoice.OFF) }.save(app)
         // 和设置页三张卡同一个写法（选长按顺带打开九键拂动）。
         if (to.corner != from.corner) to.corner.applyTo(KeyboardInputPreferences.read(app)).save(app)
         if (to.reverseSwipe != from.reverseSwipe)
@@ -438,7 +439,7 @@ object SetupGuide {
         input.captionIcon?.let { on ->
             // 字幕是插件（11-05）：要用就先从随包目录装上（不联网），入口才出现；不用只关图标，插件不动。
             if (on && !com.kingzcheung.xime.ui.caption.CaptionPlugin.install(app)) {
-                failed += "「字幕」插件没装上，可以在 设置 → 扩展 → 插件 里装。"
+                failed += "「字幕」插件安装失败。请前往“设置 → 扩展 → 插件”重新安装。"
                 return@let
             }
             runCatching { withContext(Dispatchers.Main) { com.kingzcheung.xime.ui.caption.CaptionLauncherIcon.setEnabled(app, on) } }
