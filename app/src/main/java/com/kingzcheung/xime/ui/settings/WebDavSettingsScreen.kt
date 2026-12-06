@@ -174,10 +174,16 @@ fun WebDavSettingsContent(onBack: () -> Unit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Button(enabled = busy == null, modifier = Modifier.testTag("webdav-save"), onClick = {
                             val config = WebDav.Config(url.trim(), user.trim(), password, folder.trim().ifBlank { WebDav.DEFAULT_FOLDER })
-                            WebDav.save(context, config)
-                            configured = config.configured
-                            com.kingzcheung.xime.clipboard.sync.ClipboardRelayChannel.accountChanged(context)
-                            run("test") {
+                            // 密码要走 Keystore 加密，取不到钥匙时以前会直接崩在这里；现在把原因显示出来
+                            val savedResult = runCatching {
+                                WebDav.save(context, config).getOrThrow()
+                                configured = config.configured
+                                com.kingzcheung.xime.clipboard.sync.ClipboardRelayChannel.accountChanged(context)
+                            }
+                            savedResult.onFailure { error ->
+                                message = "保存失败：${error.message ?: "密钥库不可用，重启应用后再试"}"
+                            }
+                            if (savedResult.isSuccess) run("test") {
                                 val problem = withContext(Dispatchers.IO) {
                                     com.kingzcheung.xime.webdav.WebDavClient(config).test()
                                 }

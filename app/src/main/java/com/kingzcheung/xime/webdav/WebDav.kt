@@ -46,9 +46,11 @@ object WebDav {
             it.getString(KEY_FOLDER, DEFAULT_FOLDER).orEmpty().trim())
     }
 
-    fun save(context: Context, config: Config) {
+    /** 保存账号；密码加密失败（钥匙库取不到）时不写坏数据，把原因交给界面显示。 */
+    fun save(context: Context, config: Config): Result<Unit> = runCatching {
+        val encrypted = if (config.password.isEmpty()) "" else SecureValueCipher.encrypt(config.password)
         prefs(context).edit().putString(KEY_URL, config.url.trim()).putString(KEY_USER, config.user.trim())
-            .putString(KEY_PASSWORD, if (config.password.isEmpty()) "" else SecureValueCipher.encrypt(config.password))
+            .putString(KEY_PASSWORD, encrypted)
             .putString(KEY_FOLDER, config.folder.trim()).apply()
     }
 

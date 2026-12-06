@@ -52,7 +52,9 @@ object SecureValueCipher : ValueCipher {
         synchronized(this) {
             cachedKey?.let { return it }
             val keyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-            (keyStore.getKey(ALIAS, null) as? SecretKey)?.let {
+            // 钥匙库偶发抛异常（改锁屏、系统升级、迁移），当成「取不到」处理，不把异常直接抛到界面上
+            val existing = runCatching { keyStore.getKey(ALIAS, null) as? SecretKey }.getOrNull()
+            existing?.let {
                 cachedKey = it
                 return it
             }
