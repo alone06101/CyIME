@@ -121,9 +121,10 @@ class AppUpdateCatalogTest {
         assertEquals(pageOnly, AppUpdateCatalog.withMirror(pageOnly, false))
     }
 
+    // fork：国内也不再指到上游魔搭（那边发的是官方签名包，装了覆盖不上），一律回本仓库发布页
     @Test
-    fun domesticUsersOpenModelScope() {
-        assertEquals(AppUpdateCatalog.MODELSCOPE_PAGE, AppUpdateCatalog.releasesPage(domestic = true))
+    fun forkAlwaysOpensOwnReleasesPage() {
+        assertEquals(AppUpdateCatalog.RELEASES_PAGE, AppUpdateCatalog.releasesPage(domestic = true))
         assertEquals(AppUpdateCatalog.RELEASES_PAGE, AppUpdateCatalog.releasesPage(domestic = false))
     }
 
