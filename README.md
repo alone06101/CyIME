@@ -14,7 +14,7 @@
 > 6. **备份带「我的声纹」**：speaker（字幕与个人声纹）随个人数据一起备份，重装不用重录。
 > 7. **CI 与发版**：`.github/workflows/build-apk.yml` 手动触发，填 `v<上游版本>-fork.N` 才会创建 Release。
 >
-> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.16.8-fork.1`。
+> Release 标签形如 `v<上游版本>-fork.N`。当前最新：`v1.16.8-fork.4`。
 >
 > **行为变更**：`nu`、`lu` 不再出「女」「绿」，按拼音规则改用 `nv`、`lv`（nv 女 / lv 绿 / nvsheng 女生）。
 
