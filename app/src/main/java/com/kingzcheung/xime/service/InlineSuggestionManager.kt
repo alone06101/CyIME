@@ -85,9 +85,8 @@ internal object InlineSuggestionViews {
     fun retain(keep: Collection<InlineSuggestion>) {
         val keepSet = keep.toSet()
         val stale = views.keys.filter { it !in keepSet }
-        // 只把面藏起来，不立刻回收：InlineSuggestion 只能 inflate 一次，系统刷新建议时
-        // 可能把同一个对象再交回来，保住视图才能再次显示（12-07：密码管理器的建议不显示）。
-        stale.forEach { suggestion -> views[suggestion]?.visibility = android.view.View.INVISIBLE }
+        // 不要在这里改 visibility：AndroidView 的 update 只在重组时按 shown 调 showSurface，
+        // 这里设成 INVISIBLE 之后若不再重组，建议就一直隐形（12-09：日志 size=1 但屏幕上看不到）。
         if (views.size <= MAX_RETAINED) return
         stale.take(views.size - MAX_RETAINED).forEach { release(it) }
     }
