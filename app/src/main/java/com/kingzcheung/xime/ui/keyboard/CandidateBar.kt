@@ -1352,10 +1352,12 @@ private fun AutofillSuggestionBar(
             ) {
                 itemsIndexed(suggestions, key = { index, _ -> index }) { index, suggestion ->
                     // 整条都在这块里面才显示；露一截的先藏起来（藏的是密码管理器那层图，不是 Compose 画的）。
+                    // 还没拿到布局信息时先按可见处理：首次组合 LazyRow 尚未测量，按 false 会让建议一直隐形。
                     val wholeInside by remember(index) {
                         androidx.compose.runtime.derivedStateOf {
                             val info = listState.layoutInfo
-                            val item = info.visibleItemsInfo.firstOrNull { it.index == index } ?: return@derivedStateOf false
+                            val item = info.visibleItemsInfo.firstOrNull { it.index == index }
+                                ?: return@derivedStateOf true
                             item.offset >= info.viewportStartOffset - 1 &&
                                 item.offset + item.size <= info.viewportEndOffset + 1
                         }
