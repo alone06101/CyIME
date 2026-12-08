@@ -78,10 +78,18 @@ internal object InlineSuggestionViews {
         }
     }
 
+    /** 最多留住多少条已 inflate 的视图；超过才真正释放最旧的，避免 surface 无限增长。 */
+    private const val MAX_RETAINED = 16
+
     @RequiresApi(Build.VERSION_CODES.R)
     fun retain(keep: Collection<InlineSuggestion>) {
         val keepSet = keep.toSet()
-        views.keys.filter { it !in keepSet }.forEach { release(it) }
+        val stale = views.keys.filter { it !in keepSet }
+        // 只把面藏起来，不立刻回收：InlineSuggestion 只能 inflate 一次，系统刷新建议时
+        // 可能把同一个对象再交回来，保住视图才能再次显示（12-07：密码管理器的建议不显示）。
+        stale.forEach { suggestion -> views[suggestion]?.visibility = android.view.View.INVISIBLE }
+        if (views.size <= MAX_RETAINED) return
+        stale.take(views.size - MAX_RETAINED).forEach { release(it) }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -92,7 +100,7 @@ internal object InlineSuggestionViews {
     @RequiresApi(Build.VERSION_CODES.R)
     private fun release(suggestion: InlineSuggestion) {
         views.remove(suggestion)?.surfaceControl?.let { sc ->
-            SurfaceControl.Transaction().reparent(sc, null).apply()
+            runCatching { SurfaceControl.Transaction().reparent(sc, null).apply() }
         }
     }
 }
