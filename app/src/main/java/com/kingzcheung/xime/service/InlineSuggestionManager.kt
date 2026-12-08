@@ -118,6 +118,7 @@ class InlineSuggestionManager(private val context: Context) {
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
+        Log.i("InlineSuggestionManager", "onCreateInlineSuggestionsRequest called")
         return try {
             val textColor = InlineSuggestionViews.textColorArgb.takeIf { it != 0 } ?: candidateTextColorArgb
             val altTextColor = (textColor and 0x00FFFFFF) or (0x99 shl 24)
@@ -168,11 +169,14 @@ class InlineSuggestionManager(private val context: Context) {
             val maxChipWidth = InlineSuggestionViews.chipMaxWidthPx.takeIf { it > 0 }
                 ?: (screenWidth - (2 * 64 + 24) * density).toInt()
             val spec = InlinePresentationSpec.Builder(
-                Size(0, 0), Size(maxChipWidth.coerceIn((120 * density).toInt(), screenWidth), 400)
+                // 下限不能是 0：系统会认为这块区域没有可用尺寸，直接不给建议
+                Size((120 * density).toInt(), (40 * density).toInt()),
+                Size(maxChipWidth.coerceIn((120 * density).toInt(), screenWidth), 400)
             ).setStyle(styleBundle).build()
             InlineSuggestionsRequest.Builder(listOf(spec))
                 .setMaxSuggestionCount(InlineSuggestionsRequest.SUGGESTION_COUNT_UNLIMITED)
                 .build()
+                .also { Log.i("InlineSuggestionManager", "request built maxChipWidth=$maxChipWidth") }
         } catch (e: Throwable) {
             Log.w("InlineSuggestionManager", "onCreateInlineSuggestionsRequest failed", e)
             null
@@ -181,6 +185,7 @@ class InlineSuggestionManager(private val context: Context) {
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        Log.i("InlineSuggestionManager", "onInlineSuggestionsResponse size=${response.inlineSuggestions.size}")
         isAvailable = true
         val newSuggestions = response.inlineSuggestions
         // 空响应表示宿主撤销了建议（如用户开始输入），需清除旧建议
