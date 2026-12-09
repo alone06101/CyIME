@@ -433,4 +433,8 @@ tasks.withType(org.gradle.api.tasks.testing.Test::class.java).configureEach {
     // 1.16 的学习/备份类用例会读同一个 user_ngram_cache.json 与备份目录，
     // 并行 fork 会互相写脏，因此保持串行；耗时交给工作流步骤上限兜住。
     maxParallelForks = 1
+    // Robolectric 运行时自己下载 android-all jar，默认走 Maven Central（CI 上 429/超时），
+    // 让它也走国内镜像，否则整批 Robolectric 测试会一起失败。
+    systemProperty("robolectric.dependency.repo.url", "https://maven.aliyun.com/repository/public")
+    systemProperty("robolectric.dependency.repo.id", "aliyun")
 }
