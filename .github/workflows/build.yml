@@ -103,17 +103,30 @@ jobs:
           path: app/build/test-results/testDebugUnitTest/
           retention-days: 7
           
-      - name: Build Debug APKs
-        run: ./gradlew assembleDebug --no-daemon
+      # debug 包不再产出：只留测试与正式包（用户要求：CI 绿直接发正式版）
 
-      - name: Build Plugin XIPKs
-        run: bash scripts/build-plugins.sh
-
-      - name: Upload Debug APKs
-        uses: actions/upload-artifact@v7
-        with:
-          name: debug-apks
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            build/plugin-release/*.xipk
-          retention-days: 7
+  release:
+    needs: build-and-test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: 计算下一个 fork 序号并触发正式包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          VER=$(grep -oP 'versionName = "\K[0-9.]+' app/build.gradle.kts | head -1)
+          MAX=$(gh api "repos/${{ github.repository }}/releases?per_page=100" \
+            --jq "[.[].tag_name | select(startswith(\"v${VER}-fork.\")) | sub(\"^v${VER}-fork.\";\"\") | tonumber] | max // 0")
+          NEXT=$((MAX + 1))
+          TAG="v${VER}-fork.${NEXT}"
+          echo "下一个版本：$TAG"
+          if gh workflow run build-apk.yml --repo "${{ github.repository }}" -f "version=$TAG"; then
+            echo "已触发正式包 $TAG"
+          else
+            echo "::warning::自动发版失败：仓库 Settings → Actions → General → Workflow permissions 需要设为 Read and write"
+          fi
