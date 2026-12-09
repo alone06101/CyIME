@@ -49,10 +49,13 @@ fun InlineSuggestionView(
         // 宽度按内容（WRAP_CONTENT）：原来每条固定 180dp，账号、邮箱长一点就被截掉（GitHub #117）。
         // 最宽多少由请求建议时的 InlinePresentationSpec 定（InlineSuggestionManager，按「<」和收起键之间的宽度）。
         LaunchedEffect(realSuggestion) {
+            // 高度为 0 时系统不会回调 contentView，给一个兜底高度
+            val heightPx = targetHeightPx.takeIf { it > 0 }
+                ?: with(density) { 40.dp.toPx().toInt() }
             InlineSuggestionViews.inflate(
                 realSuggestion,
                 context,
-                Size(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, targetHeightPx),
+                Size(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, heightPx),
             )
         }
 

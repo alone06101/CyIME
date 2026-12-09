@@ -64,16 +64,24 @@ internal object InlineSuggestionViews {
     fun inflate(suggestion: InlineSuggestion, context: Context, size: Size) {
         // inflate 只能对同一个对象调用一次：并发调用或系统复用同一实例时直接跳过
         synchronized(views) {
-            if (views.containsKey(suggestion) || !inflated.add(suggestion)) return
+            if (views.containsKey(suggestion) || !inflated.add(suggestion)) {
+                android.util.Log.i("InlineSuggestionView", "skip inflate key=${System.identityHashCode(suggestion)}")
+                return
+            }
             // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
             views[suggestion] = null
         }
+        android.util.Log.i("InlineSuggestionView", "inflate req ${size.width}x${size.height} key=${System.identityHashCode(suggestion)}")
         try {
             suggestion.inflate(context, size, inflateExecutor) { contentView ->
+                android.util.Log.i("InlineSuggestionView", "inflated view=${contentView != null} key=${System.identityHashCode(suggestion)}")
                 if (views.containsKey(suggestion)) views[suggestion] = contentView
             }
         } catch (e: IllegalStateException) {
-            // Already called #inflate()：这一条不再显示，别把键盘带崩
+            android.util.Log.w("InlineSuggestionView", "inflate already called key=${System.identityHashCode(suggestion)}", e)
+            synchronized(views) { views.remove(suggestion) }
+        } catch (t: Throwable) {
+            android.util.Log.e("InlineSuggestionView", "inflate failed key=${System.identityHashCode(suggestion)}", t)
             synchronized(views) { views.remove(suggestion) }
         }
     }
