@@ -49,6 +49,8 @@ fun InlineSuggestionView(
         // 已 inflate 的结果由进程级缓存保存，避免重组/进出组合时重复 inflate 崩溃。
         // 宽度按内容（WRAP_CONTENT）：原来每条固定 180dp，账号、邮箱长一点就被截掉（GitHub #117）。
         // 最宽多少由请求建议时的 InlinePresentationSpec 定（InlineSuggestionManager，按「<」和收起键之间的宽度）。
+        // 视图就绪后手动刷新一次组合：views 是 SnapshotStateMap，写入不保证这次组合会重组
+        var readyTick by remember(realSuggestion) { androidx.compose.runtime.mutableIntStateOf(0) }
         LaunchedEffect(realSuggestion) {
             // 高度为 0 时系统不会回调 contentView，给一个兜底高度
             val heightPx = targetHeightPx.takeIf { it > 0 }
@@ -57,11 +59,11 @@ fun InlineSuggestionView(
                 realSuggestion,
                 context,
                 Size(android.view.ViewGroup.LayoutParams.WRAP_CONTENT, heightPx),
-            )
+            ) { readyTick++ }
         }
 
         val view = InlineSuggestionViews.views[realSuggestion]
-        android.util.Log.i("InlineSuggestionView", "compose view=${view != null} key=${System.identityHashCode(realSuggestion)}")
+        android.util.Log.i("InlineSuggestionView", "compose view=${view != null} tick=$readyTick key=${System.identityHashCode(realSuggestion)}")
         if (view != null) {
             val widthLimit = if (maxWidthPx > 0) Modifier.widthIn(max = with(density) { maxWidthPx.toDp() }) else Modifier
             key(System.identityHashCode(realSuggestion)) {

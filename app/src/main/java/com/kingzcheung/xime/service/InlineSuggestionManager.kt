@@ -61,11 +61,12 @@ internal object InlineSuggestionViews {
         Executor { command -> Handler(Looper.getMainLooper()).post(command) }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    fun inflate(suggestion: InlineSuggestion, context: Context, size: Size) {
+    fun inflate(suggestion: InlineSuggestion, context: Context, size: Size, onReady: (() -> Unit)? = null) {
         // inflate 只能对同一个对象调用一次：并发调用或系统复用同一实例时直接跳过
         synchronized(views) {
             if (views.containsKey(suggestion) || !inflated.add(suggestion)) {
                 android.util.Log.i("InlineSuggestionView", "skip inflate key=${System.identityHashCode(suggestion)}")
+                onReady?.invoke()
                 return
             }
             // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
@@ -76,6 +77,8 @@ internal object InlineSuggestionViews {
             suggestion.inflate(context, size, inflateExecutor) { contentView ->
                 android.util.Log.i("InlineSuggestionView", "inflated view=${contentView != null} key=${System.identityHashCode(suggestion)}")
                 if (views.containsKey(suggestion)) views[suggestion] = contentView
+                // SnapshotStateMap 的写入不一定会让这里立刻重组，交给调用方自己刷新一次
+                onReady?.invoke()
             }
         } catch (e: IllegalStateException) {
             android.util.Log.w("InlineSuggestionView", "inflate already called key=${System.identityHashCode(suggestion)}", e)
