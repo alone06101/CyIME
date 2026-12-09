@@ -57,6 +57,7 @@ fun InlineSuggestionView(
         }
 
         val view = InlineSuggestionViews.views[realSuggestion]
+        android.util.Log.i("InlineSuggestionView", "compose view=${view != null} key=${System.identityHashCode(realSuggestion)}")
         if (view != null) {
             val widthLimit = if (maxWidthPx > 0) Modifier.widthIn(max = with(density) { maxWidthPx.toDp() }) else Modifier
             key(System.identityHashCode(realSuggestion)) {
@@ -64,7 +65,12 @@ fun InlineSuggestionView(
                     factory = { view },
                     modifier = Modifier.fillMaxHeight().then(widthLimit),
                     onRelease = { it.showSurface(false) },
-                    update = { it.showSurface(shown) },
+                    update = {
+                        // 强制可见：不再受整条是否在可视区内影响
+                        it.showSurface(true)
+                        if (it.visibility != android.view.View.VISIBLE) it.visibility = android.view.View.VISIBLE
+                        android.util.Log.i("InlineSuggestionView", "update surface=${it.surfaceControl != null}")
+                    },
                 )
             }
         }
