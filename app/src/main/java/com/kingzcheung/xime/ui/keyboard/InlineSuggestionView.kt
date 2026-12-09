@@ -63,7 +63,7 @@ fun InlineSuggestionView(
             ) { readyTick.intValue = readyTick.intValue + 1 }
         }
 
-        val view = InlineSuggestionViews.views[realSuggestion]
+        val view = InlineSuggestionViews.views[realSuggestion] ?: InlineSuggestionViews.retained[realSuggestion]
         android.util.Log.i("InlineSuggestionView", "compose view=${view != null} tick=${readyTick.intValue} key=${System.identityHashCode(realSuggestion)}")
         if (view != null) {
             val widthLimit = if (maxWidthPx > 0) Modifier.widthIn(max = with(density) { maxWidthPx.toDp() }) else Modifier

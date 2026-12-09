@@ -40,6 +40,13 @@ internal object InlineSuggestionViews {
     val views = mutableStateMapOf<InlineSuggestion, InlineContentView?>()
 
     /**
+     * 只用来显示的保留缓存：inflate 回调到达时目标建议可能已被 clear()/retain() 移出 [views]
+     * （16:08 日志：size=1 → tick=1 重组 → view 仍 false，就是回调被 containsKey 挡住）。
+     * 这里无条件收下视图，Compose 侧 views 取不到时再从 retained 取。
+     */
+    val retained = mutableStateMapOf<InlineSuggestion, InlineContentView?>()
+
+    /**
      * 曾经 inflate 过的对象。系统可能把同一个 InlineSuggestion 实例在建议刷新后再交回来，
      * 而此时 [views] 已被 release 清掉；再 inflate 一次就会抛 Already called #inflate()。
      * 这里用弱引用集合记一辈子，宁可这一条建议不显示，也不能让输入法崩。
@@ -76,6 +83,8 @@ internal object InlineSuggestionViews {
         try {
             suggestion.inflate(context, size, inflateExecutor) { contentView ->
                 android.util.Log.i("InlineSuggestionView", "inflated view=${contentView != null} key=${System.identityHashCode(suggestion)}")
+                // 无条件收下：目标可能已被 clear()/retain() 移出 views
+                retained[suggestion] = contentView
                 if (views.containsKey(suggestion)) views[suggestion] = contentView
                 // SnapshotStateMap 的写入不一定会让这里立刻重组，交给调用方自己刷新一次
                 onReady?.invoke()
@@ -109,7 +118,9 @@ internal object InlineSuggestionViews {
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun release(suggestion: InlineSuggestion) {
-        views.remove(suggestion)?.surfaceControl?.let { sc ->
+        val view = views.remove(suggestion) ?: retained.remove(suggestion) ?: return
+        retained.remove(suggestion)
+        view.surfaceControl?.let { sc ->
             runCatching { SurfaceControl.Transaction().reparent(sc, null).apply() }
         }
     }
