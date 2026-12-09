@@ -1342,7 +1342,6 @@ private fun AutofillSuggestionBar(
         BoxWithConstraints(Modifier.weight(1f).height(44.dp).padding(horizontal = AUTOFILL_ROW_PADDING)) {
             val roomPx = constraints.maxWidth
             val listState = rememberLazyListState()
-            val placeholderColor = visuals.accentColor.copy(alpha = 0.25f)
             LazyRow(
                 Modifier.fillMaxSize().clipToBounds().testTag("autofill-scroll"),
                 state = listState,
@@ -1353,10 +1352,6 @@ private fun AutofillSuggestionBar(
                 itemsIndexed(suggestions, key = { index, _ -> index }) { index, suggestion ->
                     // 始终显示：原来的「整条露出才显示」在本机上会把首帧判成不可见，建议只画空框。
                     Box(Modifier.fillMaxHeight().testTag("autofill-chip:$index"), contentAlignment = Alignment.Center) {
-                        if (!wholeInside) {
-                            Box(Modifier.matchParentSize().padding(vertical = 4.dp)
-                                .border(1.dp, placeholderColor, CircleShape))
-                        }
                         InlineSuggestionView(
                             suggestion = suggestion,
                             modifier = Modifier.fillMaxHeight(),
