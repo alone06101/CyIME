@@ -1,5 +1,6 @@
 package com.kingzcheung.xime.ui.keyboard
 
+import androidx.compose.ui.unit.dp
 import android.os.Build
 import android.util.Size
 import android.view.SurfaceView
