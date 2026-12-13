@@ -735,7 +735,7 @@ class KeySettingsBackupTest {
     }
 
     private fun restoreZipInJvm(bytes: ByteArray): Result<Unit> =
-        BackupRestoreTransaction.restore(app.filesDir, BackupManager.preferenceStore(app), bytes)
+        BackupRestoreTransaction.restore(app.filesDir, BackupManager.preferenceStore(app), bytes.inputStream())
 
     private fun readZipEntry(zipBytes: ByteArray, entryName: String): String? {
         ZipInputStream(zipBytes.inputStream()).use { zis ->
