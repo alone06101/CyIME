@@ -22,10 +22,10 @@ internal fun ToolbarButton.appliesTo(kind: LayoutKind): Boolean = when (this) {
 }
 
 internal fun ToolbarButton.gestureOn(prefs: KeyboardInputPreferences, chinese: Boolean = false, nine: Boolean = false): Boolean = when (this) {
-    ToolbarButton.GLIDE -> if (nine) prefs.t9GlideTyping else if (chinese) prefs.chineseGlideTyping else prefs.glideTyping
-    ToolbarButton.T9_FLICK -> prefs.t9FlickLetters &&
+    ToolbarButton.GLIDE -> if (nine) prefs.t9GlideActive else if (chinese) prefs.chineseGlideActive else prefs.englishGlideActive
+    ToolbarButton.T9_FLICK -> prefs.t9FlickLettersActive &&
         InputGestureLocks.lockFor(prefs, InputGestureLock.Option.T9_FLICK_LETTERS, true) == null
-    ToolbarButton.FOURTEEN_SWIPE -> prefs.fourteenLetterSwipe
+    ToolbarButton.FOURTEEN_SWIPE -> prefs.fourteenLetterSwipeActive
     ToolbarButton.KANA_HINTS -> prefs.kanaDirectionHints
     ToolbarButton.FLICK_DISC -> prefs.flickDirectionDisc
     else -> false
@@ -58,8 +58,10 @@ internal fun ToolbarButton.flipGesture(context: Context, prefs: KeyboardInputPre
     }
     val edit = SettingsPreferences.getPrefsPublic(context).edit()
     gestureKeys(chinese, nine).forEach { edit.putBoolean(it, next) }
-    // 三选一（12-04）：26 键开滑行就关掉键盘上手写。
-    if (this == ToolbarButton.GLIDE && !nine && next)
+    edit.remove(KeyboardInputPreferences.KEY_SLIDE_MODE_KEY)
+    // 仅中文 26 键滑行与中文 26 键键盘手写共用空闲字母区起笔，打开中文滑行时让键盘手写让位；英文滑行、九键滑行与拂动互不干涉。
+    if (this == ToolbarButton.GLIDE && chinese && !nine && next) {
         edit.putBoolean(KeyboardInputPreferences.KEYBOARD_HANDWRITING_KEY, false)
+    }
     edit.apply()
 }

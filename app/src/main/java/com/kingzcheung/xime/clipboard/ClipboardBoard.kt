@@ -161,38 +161,73 @@ internal fun clipboardPinnedPreviewHeight(recordsHeightDp: Float): Float =
     (recordsHeightDp.coerceAtLeast(0f) * .35f).coerceAtMost(112f)
 
 /**
- * 剪贴板里（没固定的）图片卡片多高（用户 11-09：图片太矮，给个选项）。固定的图片照旧只露一条。
- * 「完整」（用户 11-17，默认）：铺满卡片宽度，按图片比例定高，长图最高到整个记录区，超出的下半截裁掉
- * （用户 11-18：原来缩小整张显示，竖长截图两边空出一大块，不行）；点开照旧看原图。
- * 配合「全部」只显示最新几张图片，不会满屏都是图。
- * 「标准」：11-17 前的默认，比宽稍高，裁剪；「按图片比例」长图高、宽图矮；「矮」是 11-09 前的样子。
- * 标准和按比例都不超过记录区的六成，一张长截图不会占满面板。
+ * 剪贴板里（没固定的）图片卡片多高。11-09 起是个四选一的「图片高度」设置，用户 12-07 说这类数字档位不像产品，
+ * 去掉了：面板一律用「完整」（11-17 他定的默认）——铺满卡片宽度，按图片比例定高，长图最高到整个记录区，超出的
+ * 下半截裁掉（11-18：缩小整张显示两边空一大块，不行），点开照旧看原图。想一屏多看几条的用顶栏的「列表」，
+ * 图片拼成一排小方块。其余几种只在下面的高度计算里留着（测试用），界面上不再出现。
  */
-internal enum class ClipboardImageHeight(val key: String, val label: String, val caption: String) {
-    FULL("full", "完整", "铺满宽度，长图最高到面板高度，超出的下面裁掉"),
-    STANDARD("standard", "标准", "比宽稍高，上下裁掉一些"),
-    RATIO("ratio", "按图片比例", "长图高、宽图矮，最高到面板的六成"),
-    LOW("low", "矮", "只露一段，一屏看到的记录多"),
+internal enum class ClipboardImageHeight {
+    FULL,
+    STANDARD,
+    RATIO,
+    LOW,
 }
-
-/** Preference (board prefs) for [ClipboardImageHeight]. */
-internal const val CLIPBOARD_IMAGE_HEIGHT_KEY = "image_height"
-
-internal fun clipboardImageHeight(stored: String?): ClipboardImageHeight =
-    ClipboardImageHeight.entries.firstOrNull { it.key == stored } ?: ClipboardImageHeight.FULL
 
 /** 这种高度要读图片的宽高比。 */
 internal val ClipboardImageHeight.followsPicture: Boolean
     get() = this == ClipboardImageHeight.RATIO || this == ClipboardImageHeight.FULL
 
 /**
- * Preference (board prefs)：「全部」里显示几张没固定的图片（用户 11-17：一打开全是图片，挤掉后面的文字）。
- * 只算最新的几张；固定的图片、文字、「图片」页和分组页都不受影响，图片本身也不删。0 = 不限（11-17 前的样子）。
- * 几种来源各至少留一张（用户 11-19：拍几张照片，截图就全被挤掉了），见 [withRecentImageCount]。
+ * 「全部」里放几张没固定的图片（用户 11-17：一打开全是图片，挤掉后面的文字）。原来是 2/4/8/不限 的设置，
+ * 12-07 改成自己算：平铺时最多占两行（每列两张，手机两列 = 4 张，和原来的默认一样；平板四列 = 8 张），
+ * 列表时图片拼成一排左右滑，不挤文字，放 8 张。其余照旧在「图片」页，图片本身不删。
  */
-internal const val CLIPBOARD_RECENT_IMAGE_COUNT_KEY = "recent_image_count"
-internal val ClipboardRecentImageCounts = listOf(2, 4, 8, 0)
-internal fun clipboardRecentImageCount(stored: Int): Int = if (stored in ClipboardRecentImageCounts) stored else 4
+internal fun clipboardAutoImageCount(boardWidthDp: Float, list: Boolean): Int =
+    if (list) 8 else clipboardColumnCount(boardWidthDp) * 2
+
+/**
+ * 列表模式下每张文字卡片最多显示几行（#940 / #941）。
+ * 默认 1 行以保留 #300 紧凑列表体验；可选 1、2、4、8（界面显示「自动」，按可用空间自适应）。
+ */
+internal const val CLIPBOARD_LIST_PREVIEW_LINES_KEY = "list_preview_lines"
+internal val CLIPBOARD_LIST_PREVIEW_CHOICES = listOf(1, 2, 4, 8)
+internal fun clipboardListPreviewLines(raw: Int): Int =
+    if (raw in CLIPBOARD_LIST_PREVIEW_CHOICES) raw else 1
+
+/**
+ * 文字卡片最多几行。平铺按记录区高度和字号自动在 2..8 行间自适应；
+ * 列表模式按 [listPreviewLines] 限高（默认 1 行，8 = 自动按可用高度自适应到 1..8 行）。
+ */
+internal fun clipboardAutoCardLines(
+    recordsHeightDp: Float,
+    textPercent: Int,
+    fontScale: Float,
+    list: Boolean,
+    listPreviewLines: Int = 1,
+): Int {
+    val line = ClipboardCardLineHeightSp * fontScale.coerceAtLeast(.5f) * textPercent / 100f
+    val available = (((recordsHeightDp.coerceAtLeast(0f) * .5f) - 16f) / line).toInt()
+    return if (list) available.coerceIn(1, clipboardListPreviewLines(listPreviewLines))
+    else available.coerceIn(2, 8)
+}
+
+/** 卡片文字的行高（sp），和卡片里 Text 的 lineHeight 一致。 */
+internal const val ClipboardCardLineHeightSp = 23f
+
+/**
+ * 12-07 去掉「卡片显示行数」「图片高度」「显示几张图片」三个设置后，把旧值收拾掉一次。
+ * 选过「1 行」的人要的是一条一行（#300），给他换成列表；其余旧值直接删。返回是否该用列表。
+ */
+internal fun migrateClipboardDisplayPrefs(prefs: android.content.SharedPreferences): Boolean {
+    val oneLine = prefs.getInt("card_max_lines", 4) == 1
+    if (prefs.contains("card_max_lines") || prefs.contains("image_height") || prefs.contains("recent_image_count")) {
+        prefs.edit().apply {
+            if (oneLine && !prefs.contains(CLIPBOARD_LIST_LAYOUT_KEY)) putBoolean(CLIPBOARD_LIST_LAYOUT_KEY, true)
+            remove("card_max_lines"); remove("image_height"); remove("recent_image_count")
+        }.apply()
+    }
+    return prefs.getBoolean(CLIPBOARD_LIST_LAYOUT_KEY, false)
+}
 
 /** 剪贴板图片从哪来：真的复制过的、系统截图、相册里最近的照片。 */
 internal enum class ClipboardImageKind { COPIED, SCREENSHOT, PHOTO }

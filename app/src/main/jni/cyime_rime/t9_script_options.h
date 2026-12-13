@@ -57,6 +57,11 @@ struct T9ScriptOptions {
   // initial of a 模糊音 spelling (T9FuzzyInitials in t9_joint_decoder.cc).
   double t9_fuzzy_initial_penalty_ = 0;
   double t9_sentence_weight_ = 0.25;
+  double t9_sentence_margin_ = 4.605170185988091;  // ln(100) default; configurable via t9/sentence_margin
+  int t9_sentence_min_syllables_ = 10;             // configurable via t9/sentence_min_syllables
+  int t9_sentence_max_candidates_ = 12;            // configurable via t9/sentence_max_candidates
+  bool t9_sentence_reorder_all_ = false;           // configurable via t9/sentence_reorder_all
+  bool t9_sentence_use_context_ = false;           // configurable via t9/sentence_use_context
   string t9_sentence_model_;
   GramDb* t9_gram_db_ = nullptr;
   the<Grammar> t9_grammar_;

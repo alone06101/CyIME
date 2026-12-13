@@ -14,6 +14,7 @@
 #include <rime/gear/script_translator.h>
 #include <rime/gear/translator_commons.h>
 #include <t9_ngram_model.h>
+#include <t9_sentence_scorer.h>
 
 namespace rime {
 
@@ -336,7 +337,8 @@ void T9RescoreSentences(const T9ScriptQuery& q, const T9NgramModel* ngram, bool 
                         vector<std::pair<double, an<Sentence>>>* runners_up,
                         const deque<an<Sentence>>* built, double built_rime_weight, bool* stray_decided,
                         const vector<int>* built_fuzzy, double fuzzy_penalty,
-                        const string& left_context, double context_weight) {
+                        const string& left_context, double context_weight,
+                        const T9KvRescoreOptions* kv_opts) {
   // translator/max_sentences gave the n-best to choose from; the menu keeps one sentence, as with
   // max_sentences: 1 (followed by Rime's best when that one is a correction).
   auto corrected = [&](const an<Sentence>& sentence) {
@@ -449,14 +451,18 @@ void T9RescoreSentences(const T9ScriptQuery& q, const T9NgramModel* ngram, bool 
         for (const auto& word : sentence.components()) {
           const size_t from = byte;
           byte += word.text.size();
-          if (std::none_of(word.text.begin(), word.text.end(),
-                           [](char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'); }))
-            continue;
+          const bool has_latin = std::any_of(word.text.begin(), word.text.end(),
+                                             [](char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'); });
           const auto first = std::lower_bound(at.begin(), at.end(), from);
           const auto last = std::lower_bound(at.begin(), at.end(), byte);
           if (first == at.end() || last == at.end() || *first != from || *last != byte) continue;
-          wholes.push_back({static_cast<size_t>(first - at.begin()), static_cast<size_t>(last - at.begin()),
-                            word.weight + kDictionaryToModel});
+          const size_t char_start = static_cast<size_t>(first - at.begin());
+          const size_t char_end = static_cast<size_t>(last - at.begin());
+          if (!has_latin) {
+            if (char_end - char_start < 2 || word_id(word.text) != ::T9NgramModel::kUnseen) continue;
+            if (word.commit_count <= 0 && word.weight < -13.5) continue;
+          }
+          wholes.push_back({char_start, char_end, word.weight + kDictionaryToModel});
         }
       }
       struct State { double value; int32_t prev2, prev1; bool started; };
@@ -682,6 +688,90 @@ void T9RescoreSentences(const T9ScriptQuery& q, const T9NgramModel* ngram, bool 
       if (near_led && (near_led == near_choice || near_led->text() == near_choice->text() ||
                        near_led->text() == chosen->text() || (typed_led && near_led->text() == typed_led->text())))
         near_led.reset();
+    }
+    // All-layout post-pause Neural KV Reranking over clean, exact-typed whole sentences (pool + built).
+    // Preserves user-learned entries (commit_count > 0) and never lets fuzzy or typo-corrected readings jump exact ones.
+    if (T9RefiningSentences() && kv_opts && !kv_opts->model.empty() && T9UsesKvScorer(kv_opts->model)) {
+      const an<Sentence> incumbent = (near_choice && near_score > chosen_score) ? near_choice : chosen;
+      const double incumbent_score = (near_choice && near_score > chosen_score) ? near_score : chosen_score;
+      auto kv_ok = [&](const an<Sentence>& s) {
+        if (!s || s->fuzzy_spelling()) return false;
+        const auto nchars = utf8::distance(s->text().begin(), s->text().end());
+        const int min_c = std::max(4, kv_opts->min_syllables);
+        if (nchars < min_c || nchars > 36) return false;
+        if (nchars == 4 && s->components().size() < 2) return false;
+        return std::none_of(s->components().begin(), s->components().end(), [](const DictEntry& w) {
+          return w.commit_count > 0 || w.IsPredictiveMatch();
+        });
+      };
+      if (kv_ok(incumbent) && std::isfinite(incumbent_score)) {
+        struct Cand { double eng_score; an<Sentence> sent; bool from_near; };
+        vector<Cand> cands;
+        std::set<string> seen_txt;
+        cands.push_back({incumbent_score, incumbent, incumbent == near_choice});
+        seen_txt.insert(incumbent->text());
+
+        vector<Cand> others;
+        for (const auto& s : pool) {
+          if (plain && s->fuzzy_spelling()) continue;
+          if (!kv_ok(s) || !seen_txt.insert(s->text()).second) continue;
+          others.push_back({total(*s), s, near_words(*s) > 0});
+        }
+        if (built) {
+          for (size_t i = 0; i < built->size(); ++i) {
+            const int fz = (built_fuzzy && i < built_fuzzy->size()) ? (*built_fuzzy)[i] : 0;
+            if (fz && plain) continue;
+            const auto& s = (*built)[i];
+            if (!kv_ok(s) || !seen_txt.insert(s->text()).second) continue;
+            const double val = total(*s) + built_rime_weight * (s->weight() - chosen->weight()) - fz * fuzzy_penalty;
+            others.push_back({val, s, true});
+          }
+        }
+        std::stable_sort(others.begin(), others.end(), [](const Cand& a, const Cand& b) {
+          return a.eng_score > b.eng_score;
+        });
+        const size_t cap = static_cast<size_t>(std::max(2, std::min(28, kv_opts->max_candidates)));
+        for (size_t i = 0; i < others.size() && cands.size() < cap; ++i) {
+          cands.push_back(std::move(others[i]));
+        }
+        if (cands.size() >= 2) {
+          vector<string> texts;
+          texts.reserve(cands.size());
+          for (const auto& c : cands) texts.push_back(c.sent->text());
+          vector<double> neural;
+          const string kv_ctx = kv_opts->use_context ? left_context : string();
+          if (T9ScoreSentencesSync(kv_opts->model, kv_ctx, texts, &neural) &&
+              neural.size() == cands.size() && std::isfinite(neural[0])) {
+            size_t win = 0;
+            double best_gain = kv_opts->margin;
+            for (size_t j = 1; j < cands.size(); ++j) {
+              if (!std::isfinite(neural[j])) continue;
+              const double gain = (cands[j].eng_score - cands[0].eng_score) +
+                                  kv_opts->weight * (neural[j] - neural[0]);
+              if (gain > best_gain) { best_gain = gain; win = j; }
+            }
+            if (win > 0) {
+              // Promote KV winner into near_choice slot so existing incumbent remains runner-up behind it!
+              near_choice = cands[win].sent;
+              near_score = chosen_score + best_gain + 1e-3;
+              if (incumbent != chosen && incumbent->text() != near_choice->text() && incumbent->text() != chosen->text()) {
+                near_led = incumbent;
+              }
+            }
+            if (runners_up) {
+              for (auto& rk : ranked) {
+                for (size_t j = 0; j < cands.size(); ++j) {
+                  if (std::isfinite(neural[j]) && rk.second->text() == cands[j].sent->text()) {
+                    rk.first = cands[j].eng_score + kv_opts->weight * (neural[j] - neural[0]) +
+                               (j == win && win > 0 ? 50.0 : 0.0);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
     if (fuzzy_choice && !(fuzzy_score > std::max(chosen_score, near_score))) fuzzy_choice.reset();
     if (runners_up) {

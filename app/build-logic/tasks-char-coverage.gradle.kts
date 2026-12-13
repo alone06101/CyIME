@@ -20,8 +20,11 @@ val checkCharacterCoverage by tasks.registering {
     val strokeRoot = layout.buildDirectory.dir("generated/stroke-assets/rime_chinese")
     val cangjieRoot = layout.buildDirectory.dir("generated/cangjie-assets/rime_chinese")
     val rareTemplates = file("src/main/assets/handwriting/hanzi_rare_och.json")
-    // 内置手写模型的字表：scripts/prepare-bundled-models.py 下载到这里（打包时也从这里拿）。
+    // 内置手写模型的字表：优先读 scripts/prepare-bundled-models.py 下载的缓存，新 clone 未跑模型脚本时用仓库内同步保存的字表副本（#928），
+    // 并核对 SHA-256 与 BuiltinModelCatalog.kt 中 ochwpro 的 char_index.json 一致，保证离线新克隆直接可编译且 8105 字门禁不漏检。
     val modelIndex = rootProject.file(".gradle/bundled-model-cache/ochwpro/char_index.json")
+    val repoModelIndex = file("data/ochwpro_char_index.json")
+    val modelCatalog = file("src/main/java/com/kingzcheung/xime/model/BuiltinModelCatalog.kt")
     inputs.file(standardFile)
     inputs.dir(chineseRoot)
     inputs.dir(strokeRoot)
@@ -30,6 +33,9 @@ val checkCharacterCoverage by tasks.registering {
     // 只有模型缓存已经下载时才把它算作输入：CI 里不一定跑 scripts/prepare-bundled-models.py，
     // 直接 inputs.file().optional() 在 Gradle 9.5 仍会校验文件存在，导致整条构建失败。
     if (modelIndex.isFile) inputs.file(modelIndex)
+    // fork：仓库内还带了一份字表副本，用于新 clone 直接编译与门禁比对
+    inputs.file(repoModelIndex)
+    inputs.file(modelCatalog)
     // 表情（12-01：🌚 找不到）：面板要有 Unicode 最新一版的全部表情（肤色、组合在长按里），每个都要搜得到中文词。
     val emojiTest = rootProject.file("tools/emoji/emoji-test-18.0.txt")
     val emojiPanel = file("src/main/java/com/kingzcheung/xime/data/EmojiData.kt")
@@ -79,16 +85,33 @@ val checkCharacterCoverage by tasks.registering {
         @Suppress("UNCHECKED_CAST")
         val templateMeta = JsonSlurper().parse(rareTemplates) as Map<String, Any>
         val templateChars = (templateMeta["labels"] as String).codePoints().toArray().map { String(Character.toChars(it)) }.toSet()
+        val catalogSha = Regex("""ModelInfo\("ochwpro"[\s\S]*?ModelFile\("char_index\.json",\s*"[^"]*",\s*"([0-9a-f]{64})"""")
+            .find(modelCatalog.readText())?.groupValues?.get(1)
+            ?: error("${modelCatalog.name}: missing ochwpro char_index.json sha256")
+        fun sha256(f: File): String = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(f.readBytes()).joinToString("") { "%02x".format(it) }
+        val activeModelIndex = when {
+            modelIndex.isFile && sha256(modelIndex) == catalogSha -> modelIndex
+            repoModelIndex.isFile -> repoModelIndex
+            modelIndex.isFile -> modelIndex
+            else -> null
+        }
         val handwritingNote: String
-        if (modelIndex.isFile) {
+        if (activeModelIndex != null) {
+            val actualSha = sha256(activeModelIndex)
+            if (actualSha != catalogSha) {
+                gaps["手写字表哈希与 BuiltinModelCatalog.kt 不一致（${activeModelIndex.name}: $actualSha != $catalogSha）"] =
+                    listOf(activeModelIndex.name)
+            }
             @Suppress("UNCHECKED_CAST")
-            val modelChars = ((JsonSlurper().parse(modelIndex) as Map<String, Any>)["chars"] as List<String>).toSet()
+            val modelChars = ((JsonSlurper().parse(activeModelIndex) as Map<String, Any>)["chars"] as List<String>).toSet()
             gaps["手写缺字（模型类别和生僻字模板都没有）"] = standard.keys.filter { it !in modelChars && it !in templateChars }
             val templateOnly = standard.keys.count { it !in modelChars }
             handwritingNote = "手写：模型类别里有 ${8105 - templateOnly} 字，只靠模板 $templateOnly 字"
         } else {
-            // 手写模型是单独下载的（scripts/prepare-bundled-models.py）；CI 没下载时只提示「没查」，不算缺字。
-            println("手写没查：没有 ${modelIndex.path}（先跑 scripts/prepare-bundled-models.py），本次跳过手写检查")
+            // 手写模型是单独下载的（scripts/prepare-bundled-models.py）；仓库内的字表副本也没有时才算漏检。
+            gaps["手写没查：没有 ${modelIndex.path} 或 ${repoModelIndex.path}"] = listOf("ochwpro/char_index.json")
+            println("手写没查：没有 ${modelIndex.path}（先跑 scripts/prepare-bundled-models.py）")
             handwritingNote = "手写：没查"
         }
 

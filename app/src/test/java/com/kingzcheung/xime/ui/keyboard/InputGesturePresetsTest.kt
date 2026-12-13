@@ -110,14 +110,43 @@ class InputGesturePresetsTest {
             InputGestureLock.Option.SEMICOLON_ON_SHIFT, true)?.message)
         assertNull(InputGestureLocks.lockFor(base, InputGestureLock.Option.SHIFT_SYLLABLE_SPLIT, true))
         assertNull(InputGestureLocks.lockFor(base, InputGestureLock.Option.SEMICOLON_ON_SHIFT, true))
-        // 辅助码（12-01 统一：全拼、双拼、14 键）打字时把 Shift 键变成「辅」，和 Shift 键分词互锁；辅助码开着时它说了算。
-        assertEquals("已被「辅助码」锁定", InputGestureLocks.lockFor(base.copy(auxCodeEnabled = true),
-            InputGestureLock.Option.SHIFT_SYLLABLE_SPLIT, true)?.message)
-        assertEquals("已被「Shift 键分词」锁定", InputGestureLocks.lockFor(base.copy(shiftSyllableSplit = true),
-            InputGestureLock.Option.DOUBLE_PINYIN_AUX_CODE, true)?.message)
-        assertEquals("已被「辅助码」锁定", InputGestureLocks.lockFor(base.copy(auxCodeEnabled = true, shiftSyllableSplit = true),
-            InputGestureLock.Option.SHIFT_SYLLABLE_SPLIT, true)?.message)
+        // 12-08：「辅」已统一移到候选栏，不再占 26/14 键 Shift 或九键「符」，因此九键/26 键辅助码与 Shift 键分词互不加锁。
+        assertNull(InputGestureLocks.lockFor(base.copy(auxCodeEnabled = true),
+            InputGestureLock.Option.SHIFT_SYLLABLE_SPLIT, true))
+        assertNull(InputGestureLocks.lockFor(base.copy(shiftSyllableSplit = true),
+            InputGestureLock.Option.DOUBLE_PINYIN_AUX_CODE, true))
         assertNull(InputGestureLocks.lockFor(base, InputGestureLock.Option.DOUBLE_PINYIN_AUX_CODE, true))
+    }
+
+    @Test fun `compatible slide gestures coexist without clearing each other`() {
+        var current = base
+        current = KeySlideMode.toggle(current, KeySlideMode.CORNER_SYMBOL, enabled = true)
+        current = KeySlideMode.toggle(current, KeySlideMode.FLICK, enabled = true)
+        current = current.copy(glideTyping = true) // 英文 26 键滑行
+        current = KeySlideMode.toggle(current, KeySlideMode.STROKE_ASSIST, enabled = true)
+        current = KeySlideMode.toggle(current, KeySlideMode.HANDWRITING, enabled = true)
+
+        assertTrue(current.cornerSymbolInput)
+        assertTrue(current.cornerSwipeActive)
+        assertTrue(current.t9FlickLettersActive)
+        assertTrue(current.fourteenLetterSwipeActive)
+        assertTrue(current.englishGlideActive)
+        assertTrue(current.strokeAssistSlideActive)
+        assertTrue(current.keyboardHandwritingActive)
+
+        // 单独关闭键盘手写，不会连坐关掉角标符号、拂动、14 键左右滑、英文滑行或笔画辅助。
+        val handwritingOff = KeySlideMode.toggle(current, KeySlideMode.HANDWRITING, enabled = false)
+        assertFalse(handwritingOff.keyboardHandwritingActive)
+        assertTrue(handwritingOff.cornerSwipeActive)
+        assertTrue(handwritingOff.t9FlickLettersActive)
+        assertTrue(handwritingOff.fourteenLetterSwipeActive)
+        assertTrue(handwritingOff.englishGlideActive)
+        assertTrue(handwritingOff.strokeAssistSlideActive)
+
+        // 开启拂动或笔画辅助不会把角标输入卡强制锁成「长按输入」。
+        val flickAndStroke = base.copy(t9FlickLetters = true, strokeAssistSlide = true)
+        assertEquals(CornerInputChoice.SWIPE, CornerInputChoice.of(flickAndStroke))
+        assertNull(InputGestureLocks.glideCornerLock(flickAndStroke))
     }
 
     @Test fun `twenty six key glide locks corner symbols to long press and says which glide`() {
@@ -125,12 +154,11 @@ class InputGesturePresetsTest {
         assertEquals(CornerInputChoice.LONG_PRESS, CornerInputChoice.of(glide))
         assertEquals("已被「英文滑行」锁定", InputGestureLocks.glideCornerLock(glide)?.message)
         assertEquals("已被「中文滑行」锁定", InputGestureLocks.glideCornerLock(base.copy(chineseGlideTyping = true))?.message)
-        // 用户 11-11「只有九键不会跳转」：九键滑行占了 2～9 键的滑动，同样锁成长按；整个键盘滑动移光标时九键不滑行，不锁。
+        // 12-10：九键滑行在 2～9 键使用「大写 数字 小写」松手触发气泡，不再锁定全局角标输入方式，不跨布局影响 26 键。
         val nine = base.copy(t9GlideTyping = true)
-        assertEquals("已被「九键滑行」锁定", InputGestureLocks.glideCornerLock(nine)?.message)
-        assertEquals(CornerInputChoice.LONG_PRESS, CornerInputChoice.of(CornerInputChoice.SWIPE.applyTo(nine)))
-        assertEquals("关掉九键滑行，存的选择照旧", CornerInputChoice.SWIPE, CornerInputChoice.of(nine.copy(t9GlideTyping = false)))
-        assertNull(InputGestureLocks.glideCornerLock(nine.copy(cursorGesture = CursorGestureMode.KEYBOARD)))
+        assertNull(InputGestureLocks.glideCornerLock(nine))
+        assertEquals(CornerInputChoice.SWIPE, CornerInputChoice.of(CornerInputChoice.SWIPE.applyTo(nine)))
+        assertEquals(CornerInputChoice.SWIPE_BUBBLE, CornerInputChoice.of(CornerInputChoice.SWIPE_BUBBLE.applyTo(nine)))
         assertNull(InputGestureLocks.glideCornerLock(base))
         assertEquals(CornerInputChoice.SWIPE, CornerInputChoice.of(base))
     }

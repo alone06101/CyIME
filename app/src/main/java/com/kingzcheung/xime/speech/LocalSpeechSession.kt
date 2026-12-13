@@ -58,14 +58,52 @@ internal fun keepChinese(preview: String, refined: String, locked: Boolean): Str
 /** 字数：字母、数字、汉字，不算标点和空格。 */
 private fun spokenUnits(text: String): Int = text.count { it.isLetterOrDigit() }
 
+private const val ZH_NUM_ITN_CHARS = "零〇一二两三四五六七八九十百千万萬亿億壹贰叁肆伍陆柒捌玖拾佰仟分之点"
+
 /**
- * 第二遍（SenseVoice / X-ASR，按停顿或结束时整段）的字数不到已显示文字的一半：多半是噪音大、第二遍没听出来，
- * 不是改错。这时留下已显示的文字，不让它被吞掉（2026-11-16 用户：噪音大时手动结束，说过的话没了）。
+ * 估算首遍口语中文数字经 ITN 转写为阿拉伯数字/百分号时合理节省的字数（如「百分之九十九」5 字→「99%」2 字，
+ * 「二百零九」4 字→「209」3 字），以及相邻重复口吃字，避免误把正常的数字转写或消口吃判成漏字。
+ */
+private fun effectiveShownUnitsForLoss(shown: String, second: String): Int {
+    var count = 0
+    var prevLetterOrDigit = '\u0000'
+    for (c in shown) {
+        if (!c.isLetterOrDigit()) {
+            prevLetterOrDigit = '\u0000'
+            continue
+        }
+        val isStutterDup = c == prevLetterOrDigit && !(c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9')
+        if (!isStutterDup) count++
+        prevLetterOrDigit = c
+    }
+    val digitsInSecond = second.count { it.isDigit() }
+    if (digitsInSecond == 0) return count
+    var saved = 0
+    var i = 0
+    while (i < shown.length) {
+        if (shown[i] in ZH_NUM_ITN_CHARS) {
+            val start = i
+            while (i < shown.length && shown[i] in ZH_NUM_ITN_CHARS) i++
+            val runLen = i - start
+            if (runLen >= 3) saved += minOf(3, runLen - 1)
+        } else {
+            i++
+        }
+    }
+    return maxOf(0, count - minOf(saved, digitsInSecond * 2))
+}
+
+/**
+ * 第二遍（SenseVoice / X-ASR，按停顿或结束时整段）有效字数明显少于已显示文字（不足 65%，并剔除口吃叠字与 ITN 数字压缩）：
+ * 多半是噪音漏识别或模型截短吞字。这时留下已显示的文字，不让它被吞掉。
  * 已显示的不到 4 个字时照旧以第二遍为准：噪音里流式模型冒出的一两个字仍会被第二遍清掉。
  */
 internal fun secondPassLostText(shown: String, second: String): Boolean {
-    val before = spokenUnits(shown)
-    return before >= 4 && spokenUnits(second) * 2 < before
+    val rawBefore = spokenUnits(shown)
+    if (rawBefore < 4) return false
+    val before = effectiveShownUnitsForLoss(shown, second)
+    val after = spokenUnits(second)
+    return before >= 4 && after * 20 < before * 13
 }
 
 /** Second-pass result before text cleanup: [event] is the model's <|…|> label or empty. */
@@ -85,6 +123,13 @@ internal class LocalSpeechSession(
     private val wholeSessionBudgetMs: Long = WHOLE_SESSION_BUDGET_MS,
     /** 二次校正把关：中文有流式预览时，第二遍改动的字要过九键词组模型，否则留第一遍的字（见 [SecondPassGate]）。 */
     private val gate: SecondPassGate? = null,
+    /** 逐字打出（[SpeechPacer]）：说话中的文字一个字一个字地出；结束、出错、取消时立刻停。 */
+    pace: Boolean = false,
+    /**
+     * 停顿校正回来时已经接着说下一句了：这段先不改，留到结束时一起改（说话中不回头改旧段，免得眼睛被拉回去）。
+     * 还停着就照旧马上改，停下来核对名字的人能看到改好的字。
+     */
+    private val holdLateCorrections: Boolean = false,
 ) : ResidentSession {
     // SenseVoice alone (no streaming or rolling preview, e.g. the 完整版 without Paraformer) keeps punctuation and gets
     // the same end-of-input re-read; its segments stay at the engine's 6 s so text still appears while speaking.
@@ -105,9 +150,25 @@ internal class LocalSpeechSession(
     // re-read; 10 s used to stop the recording with an error.
     private val audio = worker("CyIME-Speech", 600)
     private val refinement = worker("CyIME-Refinement", 2)
+    private val pacing = if (pace) java.util.concurrent.Executors.newSingleThreadScheduledExecutor { task ->
+        Thread(task, "CyIME-SpeechPace").apply { isDaemon = true } } else null
+    private val pacer = pacing?.let { SpeechPacer(it, onText) }
+    /**
+     * 停掉逐字打出，之后由调用方直接给文字。[previous] 改成屏幕上真正显示的（可能还差几个字没打出），
+     * 后面「和上次不同才给」的判断才会把最终文字补上。
+     */
+    private fun stopPacing() {
+        val p = pacer ?: return
+        synchronized(outputLock) { p.cancel(); previous = p.shownText() }
+        pacing?.shutdownNow()
+    }
     private val lifecycle = Any()
     private val outputLock = Any()
     private val pending = mutableSetOf<Long>()
+    /** [holdLateCorrections]：已经续说时回来的停顿校正（段号 → 文字、边界），结束时写入。 */
+    private val held = sortedMapOf<Long, Pair<String, SpeechBoundary>>()
+    /** 最新开始的段（录音线程写）；比某段大说明那段之后又开口了。 */
+    @Volatile private var latestRegion = 0L
     private val unconfirmed = mutableSetOf<Long>()
     private val ended = mutableMapOf<Long, SpeechBoundary>()
     private val abandoned = AtomicBoolean(false)
@@ -142,7 +203,7 @@ internal class LocalSpeechSession(
     private val segmenter: SpeechSegmenter by lazy { SpeechSegmenter(engine.detector(),
         maxSegmentMs = if (wholeSentenceActive && engine.isStreaming) WHOLE_SENTENCE_MAX_SEGMENT_MS else engine.maxSegmentMs,
         onAudio = { id, samples ->
-            if (id != activeId) { activeId = id; segmentSamples = 0; previewAudio.clear() }
+            if (id != activeId) { activeId = id; latestRegion = id; segmentSamples = 0; previewAudio.clear() }
             segmentSamples += samples.size
             if (engine.isStreaming) {
                 val text = engine.accept(samples)
@@ -233,7 +294,12 @@ internal class LocalSpeechSession(
                         val second = guarded(preview, keepChinese(preview, if (wholeSentenceActive) engine.refinePunctuated(samples) else engine.refine(samples), engine.lockedChinese))
                         val text = if (engine.isStreaming && secondPassLostText(preview, second)) preview else second
                         check(System.nanoTime() < deadline) { "离线识别超时" }
-                        synchronized(outputLock) { pending.remove(id); publish(id, text, boundary, confirmed = true) }
+                        synchronized(outputLock) {
+                            pending.remove(id)
+                            if (holdLateCorrections && engine.isStreaming && latestRegion > id && !abandoned.get()) {
+                                held[id] = text to boundary; unconfirmed.remove(id)
+                            } else publish(id, text, boundary, confirmed = true)
+                        }
                     } catch (e: Exception) {
                         synchronized(outputLock) { pending.remove(id); publish(id, "", boundary) }
                         fail(if (engine.hasRefinement) "多语定稿失败：${e.message}；未将中英预览作为最终文本" else "离线识别失败：${e.message}")
@@ -256,12 +322,13 @@ internal class LocalSpeechSession(
         if (abandoned.get() || failed.get()) return@synchronized
         if (confirmed) unconfirmed.remove(id) else unconfirmed.add(id)
         val result = transcript.update(id, text, boundary)
-        if (result != previous) { previous = result; onText(result) }
+        if (result != previous) { previous = result; if (pacer != null) pacer.offer(result) else onText(result) }
     }
     private fun fail(message: String) {
         if (failed.compareAndSet(false, true) && !abandoned.get()) synchronized(outputLock) {
             unconfirmed.forEach { transcript.update(it, "", ended[it]) }
             unconfirmed.clear()
+            stopPacing()
             val safe = transcript.text()
             if (safe != previous) { previous = safe; onText(safe) }
             onError(message)
@@ -329,6 +396,13 @@ internal class LocalSpeechSession(
         val drained = audio.awaitTermination(remaining(), TimeUnit.NANOSECONDS)
         refinement.shutdown()
         val refined = refinement.awaitTermination(remaining(), TimeUnit.NANOSECONDS)
+        // 逐字打出在这里停：下面的最终文字（和 stopAsr 的返回值）之后不能再来一个迟到的半截预览。
+        stopPacing()
+        // 说话中压着没改的停顿校正，现在写进去（整句定稿还会在它之上再整段重识别一次）。
+        val heldApplied = synchronized(outputLock) {
+            held.forEach { (id, v) -> transcript.update(id, v.first, v.second) }
+            held.isNotEmpty().also { held.clear() }
+        }
         val whole = try {
             if (wholeSentenceActive && drained && refined && !failed.get() && !abandoned.get()) wholeSessionText(deadline)
             else { if (wholeSentenceActive) wholeOutcome = "skipped(drained=$drained refined=$refined failed=${failed.get()})"; null }
@@ -344,12 +418,15 @@ internal class LocalSpeechSession(
             }
             abandoned.set(true)
             if (whole != null && whole != previous) onText(whole)
-            return whole ?: transcript.text()
+            val result = whole ?: transcript.text()
+            if (whole == null && (heldApplied || pacer != null) && result != previous) onText(result)
+            return result
         }
     }
 
     override fun cancel() {
         abandoned.set(true)
+        stopPacing()
         synchronized(lifecycle) { accepting = false; audio.queue.clear(); audio.shutdown() }
         refinement.queue.clear(); refinement.shutdown()
         wholeSettled.countDown()

@@ -18,6 +18,8 @@ import com.kingzcheung.xime.ui.keyboard.PreeditEditCallbacks
 import com.kingzcheung.xime.ui.keyboard.T9Callbacks
 import com.kingzcheung.xime.ui.keyboard.ToolPanelCallbacks
 import com.kingzcheung.xime.ui.keyboard.DeleteDragSession
+import com.kingzcheung.xime.ui.keyboard.DeleteHoldSession
+import com.kingzcheung.xime.ui.keyboard.UndoCallbacks
 import com.kingzcheung.xime.ui.keyboard.isT9Schema
 import com.kingzcheung.xime.util.FileLogger
 import kotlin.math.abs
@@ -81,6 +83,18 @@ internal fun rememberImeKeyboardCallbacks(
                 }
                 DeleteDragSession(move) { service.finishDeleteDrag(generation) }
             },
+            undo = UndoCallbacks(
+                startDeleteHold = start@{
+                    if (!com.kingzcheung.xime.settings.LayoutFeatures.supports(
+                            com.kingzcheung.xime.settings.LayoutFeature.HELD_DELETE_UNDO, service.uiState.value.inputProfile))
+                        return@start DeleteHoldSession {}
+                    val held = ImeHeldBackspace(service, state.inputSessionId)
+                    held.start()
+                    DeleteHoldSession(held::finish)
+                },
+                onUndoForget = { service.keyRouter.undoForgetCandidate() },
+                onDismissForgetUndo = { service.keyRouter.dismissForgetUndo() },
+            ),
             isDeleteDragging = { service.deleteDragActive.value },
             onLetterNeighbors = { schema, encoded -> service.keyRouter.letterNeighbors = schema to encoded },
             inputAdmissionTicket = {
@@ -106,8 +120,11 @@ internal fun rememberImeKeyboardCallbacks(
                 if (service.keyboardCallbacks?.onPreeditKeyInput?.invoke(key) != true) {
                     val numberPanel = service.keyboardViewModel.keyboardState.value is com.kingzcheung.xime.ui.keyboard.KeyboardLayoutState.Number
                     val separator = key == "'" && service.candidateState.value.isComposing && !service.uiState.value.isAsciiMode
-                    // 微软双拼的 ing 在分号上：分号键交给按键队列，打字中送进 Rime 组码，没在打字时照旧按标点上屏（见 ImeKeyRouter）。
-                    val semicolonCode = key == ";" && service.keyRouter.semicolonIsCode()
+                    // 微软双拼的 ing 在分号上，或开启了「分号键引导辅助码」：分号键交给按键队列按实时组合态判断；空闲时照旧按全角/半角标点上屏。
+                    val semicolonCode = key == ";" && (service.keyRouter.semicolonIsCode() || service.keyRouter.auxCode.semicolonTriggerArmed())
+                    val semicolonIdlePunctuation = key == ";" && !numberPanel && !service.uiState.value.isAsciiMode &&
+                        service.uiState.value.inputProfile.language == com.kingzcheung.xime.settings.InputLanguage.CHINESE &&
+                        !semicolonCode && service.keyRouter.schemeCodeKey(key) == null
                     // 第三方方案字母表里的符号（声笔的 ; ' , . /）是编码键：交给按键队列送进 Rime（#87）。
                     val schemeCode = if (numberPanel) null else service.keyRouter.schemeCodeKey(key)
                     // 日语 26 键的长音键（键面 ー）送 -：和字母一样进罗马字转换（ko-hi- → コーヒー），不当标点直接上屏。
@@ -120,13 +137,18 @@ internal fun rememberImeKeyboardCallbacks(
                         service.keyRouter.handleKeyPress(schemeCode, false)
                     } else if (choonpu || zhuyinKey) {
                         service.keyRouter.handleKeyPress(key, false)
+                    } else if (semicolonIdlePunctuation) {
+                        service.textCommit.commitLiteralText(service.keyRouter.semicolonPunctuation(), preserveWidth = true)
                     } else if (!numberPanel && !separator && !semicolonCode && isLiteralPunctuation(key)) {
                         service.textCommit.commitLiteralText(key)
                     } else {
                         val mergedKey = com.kingzcheung.xime.rime.MergedLetterInput.isGroup(key,
                             !service.uiState.value.isAsciiMode &&
                             service.uiState.value.inputProfile.layout == com.kingzcheung.xime.settings.InputLayout.MERGED14)
-                        service.keyRouter.handleKeyPress(if (mergedKey) key.take(1) else key, isShifted,
+                        // 导入方案的布局版本没开「滑动精确选字母」时索引里只有合并后的拼写：右滑送来的后一个字母换成键上第一个。
+                        val typed = if (mergedKey) key.take(1) else if (isShifted || service.uiState.value.isAsciiMode) key else
+                            com.kingzcheung.xime.settings.DoublePinyinSchemes.tapOnlyKey(service, service.uiState.value.currentSchemaId, key)
+                        service.keyRouter.handleKeyPress(typed, isShifted,
                             mergedKey = mergedKey, customSwipe = swipe?.takeIf { it.matches(key, isShifted, service.uiState.value) })
                     }
                 }
@@ -175,22 +197,32 @@ internal fun rememberImeKeyboardCallbacks(
                     deletionRecovery = emptyList(),
                     pendingEnglishText = ""
                 )
+                // 点了叉：刚才让开的建议条放回来（#929）。
+                service.restoreParkedClipboardStrip()
             },
             onToggleDarkMode = { service.toggleDarkMode() },
             // 角标、长按、空格两侧标点键和符号面板上屏的符号：第三方方案把它当编码键时同样先交给 Rime（#87）。
             // 雾凇 26 键打着 Unicode 码（U26）时角标、长按的数字也接进编码（U2603 → ☃）。
             onCommitText = { text ->
                 if (service.inputReadiness.ticket() != null) {
-                    val schemeCode = if (numberPanelShown(service)) null else service.keyRouter.schemeCodeKey(text)
+                    val numberShown = numberPanelShown(service)
+                    val schemeCode = if (numberShown) null else service.keyRouter.schemeCodeKey(text)
+                    val auxText = if (numberShown || service.keyRouter.unicodeCodeDigit(text) || service.keyRouter.continuesPhraseCode(text)) null
+                        else service.keyRouter.auxCode.acceptsCommittedText(text)
                     if (schemeCode != null) service.keyRouter.handleKeyPress(schemeCode, false)
-                    else if (!numberPanelShown(service) && service.keyRouter.unicodeCodeDigit(text)) service.keyRouter.handleKeyPress(text, false)
+                    else if (!numberShown && service.keyRouter.unicodeCodeDigit(text)) service.keyRouter.handleKeyPress(text, false)
+                    else if (auxText != null) service.keyRouter.handleKeyPress(auxText, auxText.singleOrNull()?.isUpperCase() == true)
                     else service.textCommit.commitLiteralText(text)
                 }
             },
             onCommitExactText = { text ->
                 if (service.inputReadiness.ticket() != null) {
-                    val schemeCode = if (numberPanelShown(service)) null else service.keyRouter.schemeCodeKey(text)
+                    val numberShown = numberPanelShown(service)
+                    val schemeCode = if (numberShown) null else service.keyRouter.schemeCodeKey(text)
+                    val auxText = if (numberShown || service.keyRouter.unicodeCodeDigit(text) || service.keyRouter.continuesPhraseCode(text)) null
+                        else service.keyRouter.auxCode.acceptsCommittedText(text)
                     if (schemeCode != null) service.keyRouter.handleKeyPress(schemeCode, false)
+                    else if (auxText != null) service.keyRouter.handleKeyPress(auxText, auxText.singleOrNull()?.isUpperCase() == true)
                     else service.textCommit.commitLiteralText(text, preserveWidth = true)
                 }
             },
@@ -214,7 +246,7 @@ internal fun rememberImeKeyboardCallbacks(
                 val currentWidth = currentSize.width
                 // 分体时显示的是贴边占满的宽度，不是存着的非分体宽度：进调节时不拿它当起点，
                 // 否则确认（或在调节里关掉分体）会把窄键盘存成整屏宽（11-05 平板）。
-                val splitShown = service.splitKeyboardActive(s)
+                val splitShown = service.splitFullWidthActive(s)
                 service.uiState.value = service.uiState.value.copy(
                     showKeyboardResize = true,
                     resizePreviewHeightDp = currentHeight,
@@ -381,6 +413,7 @@ internal fun rememberImeKeyboardCallbacks(
                 glidePreviewer = service.keyRouter::glidePreviewer,
                 onGlideEnglishPreview = service::showGlideEnglishPreview,
                 onGlidePreviewCode = service::showGlidePreviewCode,
+            onGlidePreviewText = service::showGlidePreviewText,
                 onGlidePreviewEnd = service::endGlidePreview,
                 onGlidePreviewHold = service::holdGlidePreview,
                 onEnglishGlidePreviewHold = service::holdEnglishGlidePreview,
@@ -413,6 +446,7 @@ internal fun rememberImeKeyboardCallbacks(
                         service.isSecretEditor()) null
                     else runCatching { service.currentInputConnection?.getTextBeforeCursor(16, 0)?.toString() }.getOrNull()
                 },
+                onT9ConsumeAuxDelete = service.keyRouter::consumeAuxDelete,
                 onT9UnconsumedDelete = service.keyRouter::processDeleteKey,
                 onT9CommitIdleOne = {
                     commitIdleT9One(service.t9PartialSegments.isNotEmpty(), service.rimeEngine::queuedT9IsIdle) {
@@ -504,6 +538,9 @@ internal fun rememberImeKeyboardCallbacks(
                 },
                 onGlobalCandidateDelete = { globalIndex ->
                     service.keyRouter.deleteCandidateGlobal(globalIndex)
+                },
+                onEmojiCandidateTone = { index, global, base, toned ->
+                    service.keyRouter.selectEmojiCandidateTone(index, global, base, toned)
                 },
                 candidatePinState = { text -> service.rimeEngine.candidatePinState(text) },
                 onCandidatePin = { text, pinned -> service.keyRouter.pinCandidate(text, pinned) },
@@ -646,6 +683,8 @@ internal fun rememberImeKeyboardCallbacks(
             ),
             floating = FloatingCallbacks(
                 onFloatingModeChange = { enabled -> service.schemaController.toggleFloatingMode(enabled, floatingMinY, persist = !service.uiState.value.showKeyboardResize) },
+                onOneHandedSwitchSide = { service.switchOneHandedSide() },
+                onOneHandedExpand = { service.expandOneHandedToFullWidth() },
                 onFloatingKeyboardDrag = { dx, dy ->
                     val s = service.uiState.value
                     val density = service.resources.displayMetrics.density

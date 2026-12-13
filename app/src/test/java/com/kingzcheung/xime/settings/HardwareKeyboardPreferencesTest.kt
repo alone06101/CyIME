@@ -49,6 +49,18 @@ class HardwareKeyboardPreferencesTest {
         assertEquals(setOf("com.example.emu"), HardwareKeyboardPreferences.read(context).passthroughApps)
     }
 
+    @Test fun toolbarPositionSurvivesAndStaysInRange() {
+        // #849：拖到的位置记在设置里，换输入法、进程重启后还在；不带实体键盘设置的前缀，拖一下不重读设置。
+        assertNull(HardwareKeyboardPreferences.toolbarPosition(context))
+        HardwareKeyboardPreferences.setToolbarPosition(context, 0.25f, 0.4f)
+        assertEquals(0.25f to 0.4f, HardwareKeyboardPreferences.toolbarPosition(context))
+        assertTrue(strings.keys.none { it.startsWith(HardwareKeyboardPreferences.PREFIX) })
+        HardwareKeyboardPreferences.setToolbarPosition(context, 1.5f, -1f)
+        assertEquals(1f to 0f, HardwareKeyboardPreferences.toolbarPosition(context))
+        strings["hardware_toolbar_position"] = "x,0.5"
+        assertNull(HardwareKeyboardPreferences.toolbarPosition(context))
+    }
+
     @Test fun lastAppIsRememberedForTheSettingsPage() {
         assertNull(HardwareKeyboardPreferences.lastApp(context))
         HardwareKeyboardPreferences.noteLastApp(context, "com.example.remote")
@@ -94,6 +106,58 @@ class HardwareKeyboardPreferencesTest {
         assertEquals(HardwareKeyboardOptions(toolShortcuts = false), HardwareKeyboardPreferences.read(context))
         HardwareKeyboardPreferences.set(context, "tool_shortcuts", true)
         assertEquals(HardwareKeyboardOptions(), HardwareKeyboardPreferences.read(context))
+    }
+
+    @Test fun showScreenKeyboardIsOffByDefaultAndPersists() {
+        assertFalse(HardwareKeyboardPreferences.read(context).showScreenKeyboard)
+        HardwareKeyboardPreferences.set(context, "show_screen_keyboard", true)
+        assertEquals(HardwareKeyboardOptions(showScreenKeyboard = true), HardwareKeyboardPreferences.read(context))
+        HardwareKeyboardPreferences.set(context, "show_screen_keyboard", false)
+        assertEquals(HardwareKeyboardOptions(), HardwareKeyboardPreferences.read(context))
+    }
+
+    @Test fun arrowKeysDefaultToCandidateSelectionAndPersistAllModes() {
+        whenever(editor.remove(any())).thenAnswer {
+            strings.remove(it.getArgument<String>(0))
+            values.remove(it.getArgument<String>(0))
+            editor
+        }
+        assertEquals(HardwareArrowKeys.CANDIDATE, HardwareKeyboardPreferences.read(context).arrowKeys)
+        HardwareKeyboardPreferences.setArrowKeys(context, HardwareArrowKeys.SPELLING)
+        assertEquals(HardwareArrowKeys.SPELLING, HardwareKeyboardPreferences.read(context).arrowKeys)
+        HardwareKeyboardPreferences.setArrowKeys(context, HardwareArrowKeys.EDITOR)
+        assertEquals(HardwareArrowKeys.EDITOR, HardwareKeyboardPreferences.read(context).arrowKeys)
+        HardwareKeyboardPreferences.setArrowKeys(context, HardwareArrowKeys.CANDIDATE)
+        assertEquals(HardwareArrowKeys.CANDIDATE, HardwareKeyboardPreferences.read(context).arrowKeys)
+        assertFalse(strings.containsKey(HardwareKeyboardPreferences.PREFIX + "arrow_keys"))
+    }
+
+    @Test fun toolbarCollapseAndCustomSymbolsPersistCleanly() {
+        whenever(editor.remove(any())).thenAnswer {
+            strings.remove(it.getArgument<String>(0))
+            values.remove(it.getArgument<String>(0))
+            editor
+        }
+        val initial = HardwareKeyboardPreferences.read(context)
+        assertFalse(initial.toolbarExpanded)
+        assertTrue(initial.toolbarPunctuation)
+        assertFalse(initial.toolbarSettings)
+        assertEquals(emptyList<String>(), initial.toolbarSymbols)
+        assertFalse(initial.toolbarSymbolsCollapsed)
+
+        HardwareKeyboardPreferences.set(context, "toolbar_expanded", true)
+        HardwareKeyboardPreferences.set(context, "toolbar_settings", true)
+        HardwareKeyboardPreferences.set(context, "toolbar_symbols_collapsed", true)
+        HardwareKeyboardPreferences.setToolbarSymbols(context, listOf("、", "「」", ",", "、", "  "))
+        val updated = HardwareKeyboardPreferences.read(context)
+        assertTrue(updated.toolbarExpanded)
+        assertTrue(updated.toolbarSettings)
+        assertTrue(updated.toolbarSymbolsCollapsed)
+        assertEquals(listOf("、", "「」", ","), updated.toolbarSymbols)
+
+        HardwareKeyboardPreferences.setToolbarSymbols(context, emptyList())
+        assertEquals(emptyList<String>(), HardwareKeyboardPreferences.read(context).toolbarSymbols)
+        assertFalse(strings.containsKey(HardwareKeyboardPreferences.PREFIX + "toolbar_symbols"))
     }
 
     @Test fun eachPagingChoicePersistsIndependentlyAndDoesNotChangeShortcuts() {

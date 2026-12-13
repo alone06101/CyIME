@@ -150,7 +150,7 @@ private fun LayoutDisplayPage(
                             perOrientation = it; com.kingzcheung.xime.settings.OrientationLayouts.setEnabled(context, it)
                         })
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                    SettingsItem(Icons.TwoTone.EmojiSymbols, KEY_EDITOR_TITLE, "每个键的符号和滑动动作、角标怎么输入和显示、侧栏和数字行",
+                    SettingsItem(Icons.TwoTone.EmojiSymbols, KEY_EDITOR_TITLE, "每个键的符号和滑动动作（26 键、九键）、角标输入与反转方向、侧栏和数字行",
                         onClick = { openKeyEditor(context) }, showArrow = true)
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     var punctuationCandidate by remember {
@@ -171,16 +171,9 @@ private fun LayoutDisplayPage(
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     var digitSmartPunctuation by remember { mutableStateOf(SettingsPreferences.isDigitSmartPunctuationEnabled(context)) }
                     SettingsToggleItem(Icons.TwoTone.Dialpad, "数字后标点自动半角",
-                        "数字后输入「。」「，」「、」先上半角，后续非数字再转全角；关闭则原样上屏，退格一次可转半角",
+                        "数字后输入「。」「，」「：」（日语「、」）先上半角，后续非数字再转全角；关闭则原样上屏，退格一次可转半角",
                         checked = digitSmartPunctuation, onCheckedChange = {
                             digitSmartPunctuation = it; SettingsPreferences.setDigitSmartPunctuationEnabled(context, it)
-                        })
-                    HorizontalDivider(Modifier.padding(horizontal = 16.dp))
-                    var symbolReturn by remember { mutableStateOf(SettingsPreferences.isSymbolReturnAfterPickEnabled(context)) }
-                    SettingsToggleItem(Icons.TwoTone.EmojiSymbols, "选完符号自动返回",
-                        "在符号页点一个符号后回到打字键盘",
-                        checked = symbolReturn, onCheckedChange = {
-                            symbolReturn = it; SettingsPreferences.setSymbolReturnAfterPickEnabled(context, it)
                         })
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     var emojiReturn by remember { mutableStateOf(SettingsPreferences.isEmojiReturnAfterPickEnabled(context)) }
@@ -203,7 +196,7 @@ private fun LayoutDisplayPage(
                 SettingsSection(title = "分体与键宽", content = {
                     val split = com.kingzcheung.xime.ui.keyboard.rememberKeyboardInputPreferences().splitKeyboardEnabled
                     SettingsToggleItem(SplitKeyboardIcon, "分体键盘",
-                        "26 键和 14 键分成左右两半，九键分成数字和字母两半，屏幕窄时不分",
+                        "26 键和 14 键分成左右两半，九键分成数字和字母两半；竖屏不分，折叠屏展开时可以分",
                         checked = split, onCheckedChange = { SettingsPreferences.setSplitKeyboardEnabled(context, it) })
                     HorizontalDivider(Modifier.padding(horizontal = 16.dp))
                     val rightG = com.kingzcheung.xime.ui.keyboard.rememberKeyboardInputPreferences().splitRightG
@@ -230,6 +223,14 @@ private fun LayoutDisplayPage(
                         // 分体按 26 键中线拆左右，均匀排布在分体时不起作用：置灰并说明，不让它看着开着却没用。
                         lockMessage = if (split) "关闭「分体键盘」后可用" else null)
                     if (!split) EvenMergedKeysLegend(evenMerged)
+                    // 注音键盘两种排法（#271/#272、注音用户 11-26，同 Gboard「交错排列的注音键盘」开关）：只在开了注音时显示。
+                    if (remember(context) { com.kingzcheung.xime.settings.SchemaManager.isSchemaEnabled(context, "cyime_zhuyin") }) {
+                        HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                        val input = com.kingzcheung.xime.ui.keyboard.rememberKeyboardInputPreferences()
+                        SettingsToggleItem(Icons.TwoTone.ViewWeek, "注音键盘对齐排列",
+                            "注音键上下对齐，ㄦ 和删除键放到最下面一排；关掉是大千的交错排法",
+                            checked = input.zhuyinAligned, onCheckedChange = { input.copy(zhuyinAligned = it).save(context) })
+                    }
                 })
             }
             if (page == null) item {
@@ -740,7 +741,7 @@ private fun LayoutDisplayPage(
                     }
                     // 首选上拖选改局部（11-24 他：默认打开，只给长句；11-26 门槛从超过 6 个字放到 5 个字）；按住不拖、关着时长按首选照旧出固定、删除的卡片。
                     var sentenceDragEdit by remember { mutableStateOf(SettingsPreferences.isSentenceDragEdit(context)) }
-                    CandidateSwitchRow("拖选长句片段重新选词", "首选词达到 5 个字时，长按并横向拖动可选中片段重新选词。长按不拖动可固定或删除。全拼和双拼的 26 键、内置 14 键及自建单字母布局支持上滑后左右滑动修改单字。九键全拼完整输入后，可上滑选择同音字，点击整句确认，按退格取消。",
+                    CandidateSwitchRow("拖选长句片段重新选词", "首选词达到 5 个字时，长按并横向拖动可选中片段重新选词。长按不拖动可固定或删除。全拼和双拼的 26 键、14 键及自建布局（含十八键等合并键布局）支持上滑后左右滑动修改单字。九键全拼完整输入后，可上滑选择同音字，点击整句确认，按退格取消。",
                         sentenceDragEdit, {
                             sentenceDragEdit = it
                             SettingsPreferences.setSentenceDragEdit(context, it)
@@ -794,6 +795,7 @@ private fun LayoutDisplayPage(
                                         commentMode = mode
                                         SettingsPreferences.setCandidateCommentMode(context, mode)
                                         com.kingzcheung.xime.gloss.CandidateGlossary.prepare(context)
+                                        com.kingzcheung.xime.rime.AuxCodeComments.prepare(context)
                                     },
                                     modifier = Modifier.weight(1f), tag = "candidate-comments:${mode.name}") {
                                     CandidateCommentIllustration(mode)
@@ -816,12 +818,21 @@ private fun LayoutDisplayPage(
                             Text("候选注释内容", style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = FontWeight.Medium, modifier = Modifier.padding(start = 16.dp, top = 16.dp, bottom = 8.dp))
                             // 九键「去掉 0 键，回车加高」开着时没有「下一项」，不写九键那半句（用户 11-15）。
-                            Text("释义：中文候选显示英文，英文候选显示中文",
+                            Text("释义：中文候选显示英文，英文候选显示中文；辅助码：显示形码表或方案编码提示",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 16.dp))
                             var glossDownloadRequest by remember { mutableStateOf(0) }
                             if (commentContent == com.kingzcheung.xime.settings.CandidateCommentContent.GLOSS) {
                                 GlossDictionaryStatus(glossDownloadRequest)
+                            } else if (commentContent == com.kingzcheung.xime.settings.CandidateCommentContent.AUX_CODE) {
+                                val shapeCode = com.kingzcheung.xime.settings.SpellingPatches.auxCode(context)
+                                Text(
+                                    if (shapeCode != null) "当前使用「${shapeCode.title}」标注候选编码（可在「辅助码 → 形码表」切换）"
+                                    else "未选内置形码表时保留方案自带注释（含 helpcode / hint）；也可在「辅助码 → 形码表」选用自然码或小鹤形码",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                )
                             }
                             Row(Modifier.fillMaxWidth().choiceCardRowHeight(136.dp).padding(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -829,14 +840,16 @@ private fun LayoutDisplayPage(
                                     IllustratedChoiceCard(when (content) {
                                         com.kingzcheung.xime.settings.CandidateCommentContent.PINYIN -> "拼音"
                                         com.kingzcheung.xime.settings.CandidateCommentContent.GLOSS -> "释义"
+                                        com.kingzcheung.xime.settings.CandidateCommentContent.AUX_CODE -> "辅助码"
                                     }, commentContent == content,
                                         onClick = {
                                             // 刚选释义且词典没下载：直接开始下载，不让用户去商店找。
                                             if (content == com.kingzcheung.xime.settings.CandidateCommentContent.GLOSS &&
                                                 commentContent != content) glossDownloadRequest++
-                                            // 「自动」在手机竖屏（候选栏不到 480dp）不显示注释，选了释义也看不到英文（B 站反馈 10-31）。
-                                            // 选释义就是要看释义：自动改成显示，上面的选择跟着变，想窄屏隐藏可以再改回自动。
-                                            if (content == com.kingzcheung.xime.settings.CandidateCommentContent.GLOSS &&
+                                            // 「自动」在手机竖屏（候选栏不到 480dp）不显示注释，选了释义/辅助码也看不到：
+                                            // 自动改成显示，上面的选择跟着变，想窄屏隐藏可以再改回自动。
+                                            if ((content == com.kingzcheung.xime.settings.CandidateCommentContent.GLOSS ||
+                                                    content == com.kingzcheung.xime.settings.CandidateCommentContent.AUX_CODE) &&
                                                 commentMode == com.kingzcheung.xime.settings.CandidateCommentMode.AUTO) {
                                                 commentMode = com.kingzcheung.xime.settings.CandidateCommentMode.SHOW
                                                 SettingsPreferences.setCandidateCommentMode(context, commentMode)
@@ -844,6 +857,7 @@ private fun LayoutDisplayPage(
                                             commentContent = content
                                             SettingsPreferences.setCandidateCommentContent(context, content)
                                             com.kingzcheung.xime.gloss.CandidateGlossary.prepare(context)
+                                            com.kingzcheung.xime.rime.AuxCodeComments.prepare(context)
                                         },
                                         modifier = Modifier.weight(1f), tag = "candidate-comment-content:${content.name}") {
                                         CandidateCommentContentIllustration(content)
@@ -858,10 +872,11 @@ private fun LayoutDisplayPage(
             }
 
             if (page == "key_tips") item { KeyTipsSettings() }
+            if (page == "gestures") item { KeySlideModeSection() }
             // 角标怎么输入、键上显示 12-04 搬进「自定义按键」（用户：自定义按键相关的设置放到一起），这里只留一行指过去。
             if (page == "gestures") item {
                 SettingsSection(title = "角标与长按", content = {
-                    KeyEditorJumpRow("按键角标的符号和数字", "输入方式、反转方向、键上显示，都在「$KEY_EDITOR_TITLE」里",
+                    KeyEditorJumpRow("按键角标、滑动动作与反转方向", "输入方式、反转上下滑方向、26 键与九键滑动动作、键上显示，都在「$KEY_EDITOR_TITLE」里",
                         "gestures-key-editor-jump")
                 })
             }
@@ -871,7 +886,7 @@ private fun LayoutDisplayPage(
             // 大多数人不会去调的时长、距离滑条收在一起，默认收起（用户 10-31）；设置搜索点中会自动展开。
             if (page == "gestures") item {
                 InputExperienceSettings(setOf(InputExperiencePart.TIMING), "时长与距离",
-                    collapsedSummary = "长按时长、光标灵敏度")
+                    collapsedSummary = "空格与语言键长按、光标灵敏度")
             }
             // 隐藏操作的说明（用户 10-31）：这一页最下面一行，点进去是「按键技巧」；它不是设置，不占上面的位置。
             if (page == "gestures") item {

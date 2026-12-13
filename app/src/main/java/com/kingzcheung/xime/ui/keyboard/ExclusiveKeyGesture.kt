@@ -60,6 +60,8 @@ internal data class KeyGestureActions(
     val onLongPressSelect: ((String) -> Unit)? = null,
     val onLongPressFeedback: () -> Unit = {},
     val longPressTimeoutMillis: Long? = null,
+    /** 有长按列表、没给 [longPressTimeoutMillis] 时按多久弹出；字母键按「长按时长」滑条换算后传进来（12-07）。 */
+    val bubbleTimeoutMillis: Long = LETTER_BUBBLE_LONG_PRESS_MS,
     /**
      * [onLongPress] 到点立刻输入的那个字（「长按输入」的角标、九键数字）：同一刻气泡换成它，按住一直显示，松手消失。
      * 不受按压气泡开关限制，和长按菜单一样是选择反馈。
@@ -131,7 +133,7 @@ internal fun letterSwipeCornerLabels(key: String): Pair<String?, String?> {
  */
 internal fun KeyGestureActions.longPressDelayMillis(systemTimeoutMillis: Long): Long? =
     if (longPressItems.isEmpty() && onLongPress == null) null
-    else longPressTimeoutMillis ?: if (longPressItems.isNotEmpty()) 400L else systemTimeoutMillis
+    else longPressTimeoutMillis ?: if (longPressItems.isNotEmpty()) bubbleTimeoutMillis else systemTimeoutMillis
 
 /**
  * [reserveDragForGlide]：这个键上的拖动留给滑行（九键滑行、26 键英文/中文滑行），键自己不做上下滑、拂动。
@@ -320,7 +322,11 @@ internal suspend fun PointerInputScope.detectExclusiveKeyGestures(
                 val blockedUp = verticalDrag == true && actions.blockUpSwipe && dy < -swipeThreshold
                 val blockedDown = verticalDrag == true && actions.blockDownSwipe && dy > swipeThreshold
                 // Free flicks are decided where the finger lifts, so leaving the centre is not sticky.
-                val outsideCentre = !reserveDragForGlide && actions.freeDirection && !atKeyCentre && maxOf(abs(dx), abs(dy)) > swipeThreshold
+                // 14 键/合并键左右滑（默认 24dp）与上下滑角标（默认 50dp）距离独立：按当前扇区轴各自的阈值判定，避免快打两指交叠漏判或阈值不相等时误吞。
+                val activeFreeThreshold = if (verticalDrag == false) horizontalThreshold else swipeThreshold
+                val activeFreeDistance = if (verticalDrag == false) abs(dx) else abs(dy)
+                val outsideCentre = !reserveDragForGlide && actions.freeDirection && !atKeyCentre &&
+                    verticalDrag != null && activeFreeDistance > activeFreeThreshold
                 crossedSwipeThreshold = if (actions.freeDirection) outsideCentre
                     else crossedSwipeThreshold || up || downSwipe || left || right || blockedUp || blockedDown
                 press.swipeScope = if (letter && !slid && !longPressed && !crossedSwipeThreshold && verticalDrag != null)
