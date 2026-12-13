@@ -109,10 +109,15 @@ class SettingsSearchTest {
         assertEquals(pages, linked)
     }
 
-    /** 「时长与距离」默认收起：里面每一项搜到都要能让它自动展开（用户 10-31）。 */
+    /**
+     * 「时长与距离」默认收起：里面每一项搜到都要能让它自动展开（用户 10-31）。
+     *
+     * 条目数 6→5：上游 4ef5a50db 把「长按语言键切换输入法」「长按语言键弹出列表」两条并成
+     * 「长按语言键」一条（搜索词合并到它的 keywords 里），这里只守住「索引里有的都能自动展开」。
+     */
     @Test fun foldedTimingItemsExpandOnSearch() {
         val folded = SettingsSearchIndex.filter { it.section == "时长与距离" }.map { it.title }
-        assertEquals(6, folded.size)
+        assertEquals(5, folded.size)
         assertTrue("没登记自动展开：${folded - TIMING_SEARCH_KEYS}", TIMING_SEARCH_KEYS.containsAll(folded))
     }
 

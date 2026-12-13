@@ -534,6 +534,9 @@ internal val SettingsSearchIndex: List<SettingsSearchEntry> = run {
         SettingsSearchEntry("导出备份", backup, SettingsRoutes.Backup, "导出 备份 zip 换机", anchor = "手机备份（ZIP）"),
         SettingsSearchEntry("从备份恢复", backup, SettingsRoutes.Backup, "恢复 导入 还原 备份文件", anchor = "手机备份（ZIP）"),
         SettingsSearchEntry("包含剪贴板历史", backup, SettingsRoutes.Backup, "剪贴板 历史 备份 没固定 记录 一起备份", section = "备份内容"),
+        // 上游 1.16.11 新加的两个备份开关（完整备份 / 含密钥），没进搜索索引，SettingsSearchCoverageTest 会点名。
+        SettingsSearchEntry("完整备份（含插件与模型）", backup, SettingsRoutes.Backup, "完整备份 插件 插件配置 语音模型 手写模型 OCR 模型 打包 体积 1GB 大文件", section = "备份内容"),
+        SettingsSearchEntry("含密钥（重装后不用重填）", backup, SettingsRoutes.Backup, "密钥 插件密钥 WebDAV 密码 剪贴板同步 凭据 明文 重装 不用重填 安全", section = "备份内容"),
         SettingsSearchEntry("自定义按键备份", backup, SettingsRoutes.Backup, "自定义按键 按键备份 导出按键 导入按键 上下滑 角标 符号 滑动动作 侧栏 符号预设 保存符号预设 载入符号预设 cyime-keys"),
         SettingsSearchEntry("管理符号预设", backup, SettingsRoutes.Backup, "符号预设 保存符号预设 载入符号预设 存为版本 载入版本 命名版本 自定义按键 26键符号", section = "自定义按键备份"),
         SettingsSearchEntry("跨端备份（JSON）", backup, SettingsRoutes.Backup, "跨端 同步 数据共享 迁移 词库 短语 选词记忆 外观 偏好 Windows Linux iOS 鸿蒙 JSON"),

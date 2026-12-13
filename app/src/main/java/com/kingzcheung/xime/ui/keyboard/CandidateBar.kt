@@ -544,7 +544,10 @@ fun CandidateBar(
             it.preeditText.ifEmpty { it.inputText }
         }.orEmpty()
     } else ""
-    val preeditText = listOf(existingPreedit, strokePreedit, glidePreviewText)
+    // 滑行预览也是「编码」：设置成显示在输入框（INPUT_TEXT_INPUT_BOX）时不在候选栏出现，
+    // 否则同一个拼音会同时出现在输入框和候选栏（上游 CandidateBarFeedbackTest 门禁）。
+    val glidePreedit = if (previewPrefs.showCodeInCandidateBar) glidePreviewText else ""
+    val preeditText = listOf(existingPreedit, strokePreedit, glidePreedit)
         .filter { it.isNotBlank() }.joinToString(" ")
     // 编码只显示在选中的一处：显示在输入框时不再另浮拼音气泡，但正在输入笔画筛选（strokePreedit 不空）时仍在顶部拼音栏显示笔画。
     val showPreedit = showPreeditPreview && showInputTextRow && preeditText.isNotEmpty()

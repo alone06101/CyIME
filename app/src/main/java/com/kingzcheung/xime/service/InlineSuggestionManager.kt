@@ -72,9 +72,6 @@ internal object InlineSuggestionViews {
     private val inflated: MutableSet<InlineSuggestion> =
         java.util.Collections.newSetFromMap(java.util.WeakHashMap<InlineSuggestion, Boolean>())
 
-    /** 最多留住多少条已 inflate 的视图；超过才真正释放最旧的，避免 surface 无限增长。 */
-    private const val MAX_RETAINED = 16
-
     /**
      * 候选栏现在的样子，由键盘报上来（[CandidateBar] 每次重组时更新）；下次向系统要建议时按它画胶囊。
      * 字色、强调色用键盘真正在用的颜色（背景图、玻璃下的字色和主题表里的不一定一样）；
@@ -128,15 +125,22 @@ internal object InlineSuggestionViews {
         }
         try {
             suggestion.inflate(context, size, inflateExecutor) { contentView ->
-                // 无条件收下：目标可能已被 clear()/retain() 移出 views
-                retained[suggestion] = contentView
+                // fork：回调可能晚于 clear()/retain() 到达。只有目标建议此刻仍在 views 里（说明它还在
+                // 当前建议列表中）才收下；已经撤下的建议不能靠迟到的回调重新挂上，否则 contains() 会
+                // 一直为真、撤下的胶囊又冒出来（上游 InlineSuggestionLifecycleTest 门禁即此条）。
                 if (contentView == null) {
                     views.remove(key)
                     widths.remove(key)
                     onReady?.invoke()
                     return@inflate
                 }
-                if (views.containsKey(key)) views[key] = contentView
+                if (!views.containsKey(key)) {
+                    Log.i("InlineSuggestionView", "drop late view key=${System.identityHashCode(suggestion)}")
+                    onReady?.invoke()
+                    return@inflate
+                }
+                retained[suggestion] = contentView
+                views[key] = contentView
                 val intrinsic = contentView.layoutParams?.width?.takeIf { it > 0 }
                     ?: contentView.measuredWidth.takeIf { it > 0 }
                 if (intrinsic != null) {
@@ -166,16 +170,18 @@ internal object InlineSuggestionViews {
     @RequiresApi(Build.VERSION_CODES.R)
     fun retain(keep: Collection<InlineSuggestion>) {
         val keepSet = keep.mapTo(HashSet()) { InlineSuggestionKey(it) }
-        val stale = views.keys.filter { it !in keepSet }
-        // 不要在这里改 visibility：AndroidView 的 update 只在重组时按 shown 调 showSurface，
-        // 这里设成 INVISIBLE 之后若不再重组，建议就一直隐形（12-09：日志 size=1 但屏幕上看不到）。
-        if (views.size <= MAX_RETAINED) return
-        stale.take(views.size - MAX_RETAINED).forEach { release(it) }
+        // fork：保活只发生在 inflate 回调迟到的那一瞬（见 inflate 里的判断）；建议被系统收走时
+        // 必须立刻释放，否则 retain(emptyList()) 之后 contains() 仍为真，撤下的胶囊会残留。
+        views.keys.filter { it !in keepSet }.forEach { release(it) }
+        retained.keys.filter { InlineSuggestionKey(it) !in keepSet }.forEach { retained.remove(it) }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun releaseAll() {
         views.keys.toList().forEach { release(it) }
+        // views 里没有、只在 retained 里留着的孤儿视图也要清掉，否则 contains() 仍会命中已撤下的建议。
+        retained.clear()
+        widths.clear()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)

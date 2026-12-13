@@ -43,8 +43,10 @@ class AuxCodeCommentsTest {
     @Test fun loadsRealFlypyAndZrmShapeTablesFromAssets() {
         val assetsRoot = sequenceOf(
             File("app/src/main/assets"),
+            File("src/main/assets"),
             File("D:/GitHub/CyIME/app/src/main/assets"),
-        ).first { it.isDirectory }
+        ).firstOrNull { it.isDirectory }
+            ?: error("找不到 assets 目录（工作目录=${File("").absolutePath}）")
         val flypy = AuxCodeTables.loadShapeDict({ File(assetsRoot, it).inputStream() }, "cyime_aux_flypy")
         val zrm = AuxCodeTables.loadShapeDict({ File(assetsRoot, it).inputStream() }, "cyime_aux_zrm")
         assertTrue(flypy.size > 5000)

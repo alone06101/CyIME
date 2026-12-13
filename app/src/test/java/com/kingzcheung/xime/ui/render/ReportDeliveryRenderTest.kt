@@ -17,6 +17,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.kingzcheung.xime.report.ContribUpload
 import com.kingzcheung.xime.ui.i18n.LocalUiTranslations
 import com.kingzcheung.xime.ui.i18n.UiTexts
+import com.kingzcheung.xime.ui.i18n.UiTranslations
 import com.kingzcheung.xime.ui.settings.FeedbackScreen
 import com.kingzcheung.xime.ui.settings.TypoReportScreen
 import com.kingzcheung.xime.ui.theme.XimeTheme
@@ -35,7 +36,12 @@ class ReportDeliveryRenderTest {
 
     @Test fun guidanceMatchesTheAvailableActionsInBothLanguages() {
         val english = mutableStateOf(false)
-        val translations = UiTexts.english(rule.activity)
+        // 直读 assets 里的 en.tsv 再 parse，不用 UiTexts.english()：那是 @Volatile 单例，
+        // 同一 JVM 里若先有别的测试把它读失败落成 EMPTY，本类就永远拿不到英文（forkEvery=80 混跑时会偶发）。
+        val translations = UiTranslations.parse(
+            rule.activity.assets.open(UiTexts.ASSET).bufferedReader().use { it.readText() },
+        )
+        require(translations.size > 1000) { "英文表只解析出 ${translations.size} 条" }
         rule.setContent {
             XimeTheme(darkTheme = false) {
                 CompositionLocalProvider(LocalUiTranslations provides if (english.value) translations else null) {
