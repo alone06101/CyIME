@@ -16,14 +16,14 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        // 同上：先国内镜像，避免 CI 上 Maven Central 429
-        maven("https://maven.aliyun.com/repository/public") { name = "AliyunPublic" }
-        maven("https://maven.aliyun.com/repository/google") { name = "AliyunGoogle" }
         google()
         mavenCentral()
         maven("https://jitpack.io") {
             content { includeGroup("cz.adaptech.tesseract4android") }
         }
+        // 国内镜像作兜底：放官方源之后，避免镜像抖动（12-21 两次 CI 都卡在 Could not resolve androidx.*）直接断掉解析
+        maven("https://maven.aliyun.com/repository/public") { name = "AliyunPublic" }
+        maven("https://maven.aliyun.com/repository/google") { name = "AliyunGoogle" }
     }
 }
 
