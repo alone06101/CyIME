@@ -15,7 +15,6 @@ class T9DoublePinyinOutputParityTest {
         /** 九键全拼有、九键双拼故意不加的过滤器：它们按全拼的数字编码或全拼读音认输入，双拼的两键数字码对不上。 */
         val EXCEPTIONS = mapOf(
             "lua_filter@*cyime_rare_order" to "生僻字排序跟 cyime_rare_chars 翻译器走，九键双拼没有这个翻译器（它按全拼数字码查表）",
-            "lua_filter@*cyime_rare_chars*standard" to "生僻字过滤跟 lua_translator@*cyime_rare_chars 配套（上游 12-16 新增），那个翻译器按全拼数字码查表，九键双拼没有这个翻译器",
             "cyime_datetime" to "时间日期跟 t9_date_translator 走，快捷码按全拼数字码认（sj rq），九键双拼的码不同",
             "lua_filter@*cyime_greek_letters" to "希腊字母名按全拼读音或全拼数字码比对，九键双拼的两键数字码对不上",
         )

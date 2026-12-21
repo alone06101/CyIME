@@ -221,7 +221,6 @@ engine:
     - simplifier@cyime_chemistry
     # 打希腊字母名出希腊字母（设置 › 语言与方案 › 中文输出，默认关）：xita 第 3 个候选是 θ Θ，见 lua/cyime_greek_letters.lua。
     - lua_filter@*cyime_greek_letters
-    - lua_filter@*cyime_rare_chars*standard
     - simplifier@traditionalize
     # 我的短语里写的「余」照写的出（余宛如），见 traditionalize_user。
     - simplifier@traditionalize_user
