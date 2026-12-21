@@ -81,9 +81,6 @@ object AppUpdater {
         null
     }
 
-    /** 自用版：只查不装，见 [fetchLatest]。 */
-    val privateBuild: Boolean get() = BuildConfig.DEV_TOOLS
-
     private val _state = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
     val state: StateFlow<AppUpdateState> = _state
 
@@ -157,21 +154,28 @@ object AppUpdater {
         }
     }
 
-    /** fork：只查本仓库的 GitHub Release。上游魔搭的 releases.json 发的是官方签名包，下载了也覆盖不上。 */
+    /**
+     * fork：只查本仓库的 GitHub Release（domestic 参数保留签名以兼容调用方）。
+     * 上游魔搭的 releases.json 发的是官方签名包，下载了也覆盖不上。
+     * 上游 1.16.13 的双源合并（best / needsOtherSource）保留结构，源列表只留 GitHub 一个。
+     */
     private fun fetchLatest(@Suppress("UNUSED_PARAMETER") domestic: Boolean): AppRelease? {
         var firstError: Exception? = null
+        var best: Pair<AppRelease, Boolean>? = null
         for (fromModelScope in listOf(false)) {
             try {
                 val latest = fetchFrom(fromModelScope) ?: continue
-                // 自用版（打包器「装到我的设备」）带个人九键模型、CyLM 和私有释义，公开包覆盖上去会把它们换掉：
-                // 只提示有新版，不给一键下载安装，点了去发布页。
-                return if (privateBuild) latest.copy(asset = null) else AppUpdateCatalog.withMirror(latest, fromModelScope)
+                best = AppUpdateCatalog.newerOf(best, latest to fromModelScope)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 FileLogger.w(TAG, "${if (fromModelScope) "魔搭" else "GitHub"} 查不到更新：${e.message}")
                 if (firstError == null) firstError = e
             }
+        }
+        best?.let { (latest, fromModelScope) ->
+            // 作者的设备装的就是公开包（11-24）：自用版也照公开版下载安装，不另走一条路。
+            return AppUpdateCatalog.withMirror(latest, fromModelScope)
         }
         firstError?.let { throw it }
         return null

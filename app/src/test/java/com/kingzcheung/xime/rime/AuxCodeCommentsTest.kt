@@ -41,12 +41,12 @@ class AuxCodeCommentsTest {
     }
 
     @Test fun loadsRealFlypyAndZrmShapeTablesFromAssets() {
+        // Gradle 跑单测时工作目录是 app/，IDE 里可能是仓库根目录（#986：以前写死了作者电脑的 D:/GitHub/CyIME）。
         val assetsRoot = sequenceOf(
-            File("app/src/main/assets"),
             File("src/main/assets"),
-            File("D:/GitHub/CyIME/app/src/main/assets"),
-        ).firstOrNull { it.isDirectory }
-            ?: error("找不到 assets 目录（工作目录=${File("").absolutePath}）")
+            File("app/src/main/assets"),
+        ).firstOrNull { File(it, "rime_chinese").isDirectory }
+            ?: error("找不到含 rime_chinese 的 assets 目录（工作目录=${File("").absolutePath}）")
         val flypy = AuxCodeTables.loadShapeDict({ File(assetsRoot, it).inputStream() }, "cyime_aux_flypy")
         val zrm = AuxCodeTables.loadShapeDict({ File(assetsRoot, it).inputStream() }, "cyime_aux_zrm")
         assertTrue(flypy.size > 5000)

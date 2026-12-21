@@ -284,9 +284,50 @@ object BackupManager {
         return root.toString()
     }
 
-    /** 写本地备份包到 [output]，返回写入的文件数（不含设置 JSON）。[clipboard]：剪贴板记录 JSON，null 不写。 */
+    /** 关闭「包含词库和学习记录」导出时，一并剔除存在主设置里的外语/直上屏选词学习键。 */
+    internal fun stripPersonalLearningPrefs(json: String): String {
+        val root = org.json.JSONObject(json)
+        root.keys().asSequence().toList()
+            .filter(com.kingzcheung.xime.association.DirectWordLearning::isLearningPrefKey)
+            .forEach { root.remove(it) }
+        return root.toString()
+    }
+
+    /** 打字统计在备份包里的条目（上游 1.16.13）：只有计数，没有打过的文字，总会带。 */
+    internal const val TYPING_STATS_ENTRY = META_PREFIX + "typing_stats.txt"
+
+    /** 备份包里的打字统计文本；旧备份没有、或大得不像统计时为 null。 */
+    internal fun typingStatsEntry(bytes: ByteArray): String? = metaTextEntry(bytes, TYPING_STATS_ENTRY, MAX_TYPING_STATS_BYTES)
+
+    /** 打字统计文件正常几十 KB（按天明细最多 400 天），超过这个就不认。 */
+    private const val MAX_TYPING_STATS_BYTES = 4L * 1024 * 1024
+
+    /** 本机打字统计写成备份条目；没有统计或读不到时为 null（不影响其余备份）。 */
+    private fun typingStatsBackupText(context: Context): String? = runCatching {
+        com.kingzcheung.xime.stats.TypingStats.backupText(context)
+    }.onFailure { Log.w(TAG, "typing stats backup skipped", it) }.getOrNull()
+
+    private fun metaTextEntry(bytes: ByteArray, entryName: String, maxBytes: Long): String? =
+        ZipInputStream(bytes.inputStream()).use { input ->
+            generateSequence { input.nextEntry }.firstOrNull { incomingEntry(it.name) == entryName } ?: return null
+            val out = java.io.ByteArrayOutputStream()
+            val chunk = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(chunk)
+                if (read < 0) break
+                out.write(chunk, 0, read)
+                if (out.size() > maxBytes) return null
+            }
+            out.toString(Charsets.UTF_8.name())
+        }
+
+    /**
+     * 写本地备份包到 [output]，返回写入的文件数（不含设置 JSON）。
+     * [clipboard]：剪贴板记录 JSON，null 不写；[includeAssets]/[includeSecrets]：fork 的完整备份与密钥；
+     * [typingStats]：打字统计文本（上游 [TYPING_STATS_ENTRY]），null 不写。
+     */
     fun writeLocalBackup(context: Context, output: OutputStream, includePersonal: Boolean, clipboard: String? = null,
-        includeAssets: Boolean = false, includeSecrets: Boolean = false): Int {
+        includeAssets: Boolean = false, includeSecrets: Boolean = false, typingStats: String? = null): Int {
         val settingsPrefs = context.getSharedPreferences(PREFS_NAME_SETTINGS, Context.MODE_PRIVATE)
         if (!KeySettingsBackup.canonical(prefsToJson(settingsPrefs))) {
             runCatching {
@@ -294,7 +335,8 @@ object BackupManager {
                 LetterSwipeBindings.load(context, false)
             }
         }
-        val settings = stripDeviceState(prefsToJson(settingsPrefs))
+        val strippedSettings = stripDeviceState(prefsToJson(settingsPrefs))
+        val settings = if (includePersonal) strippedSettings else stripPersonalLearningPrefs(strippedSettings)
         val keySnapshot = KeySettingsBackup.canSnapshotInArchive(settings)
         val files = localBackupFiles(context.filesDir, includePersonal, includeAssets)
         ZipOutputStream(output).use { zos ->
@@ -325,6 +367,7 @@ object BackupManager {
             if (includeSecrets) {
                 collectSecrets(context)?.let { put(SECRETS_ENTRY, it.toByteArray(Charsets.UTF_8)) }
             }
+            typingStats?.let { put(TYPING_STATS_ENTRY, it.toByteArray(Charsets.UTF_8)) }
             files.forEach { (name, file) ->
                 zos.putNextEntry(ZipEntry(name))
                 file.inputStream().use { it.copyTo(zos) }
@@ -339,16 +382,18 @@ object BackupManager {
     fun exportTo(context: Context, uri: Uri, includePersonal: Boolean, includeClipboardHistory: Boolean = false,
         includeAssets: Boolean = false, includeSecrets: Boolean = false): Result<Int> = runCatching {
         val clipboard = clipboardBackupJson(context, includeClipboardHistory)
+        val typingStats = typingStatsBackupText(context)
         val output = context.contentResolver.openOutputStream(uri, "wt") ?: error("无法写入所选位置")
-        output.use { writeLocalBackup(context, it, includePersonal, clipboard, includeAssets, includeSecrets) }
+        output.use { writeLocalBackup(context, it, includePersonal, clipboard, includeAssets, includeSecrets, typingStats) }
     }.onFailure { Log.e(TAG, "exportTo failed", it) }
 
     /** 备份包字节，内容和「导出备份」一样（WebDAV 上传用）。 */
     fun archiveBytes(context: Context, includePersonal: Boolean, includeClipboardHistory: Boolean,
         includeAssets: Boolean = false, includeSecrets: Boolean = false): ByteArray {
         val clipboard = clipboardBackupJson(context, includeClipboardHistory)
+        val typingStats = typingStatsBackupText(context)
         return java.io.ByteArrayOutputStream().also {
-            writeLocalBackup(context, it, includePersonal, clipboard, includeAssets, includeSecrets)
+            writeLocalBackup(context, it, includePersonal, clipboard, includeAssets, includeSecrets, typingStats)
         }.toByteArray()
     }
 
@@ -414,32 +459,73 @@ object BackupManager {
         }
     }.getOrDefault(false)
 
-    /** 恢复后重新部署 Rime 并刷新自定义布局缓存，使设置立即生效。 */
+    /**
+     * 恢复备份并验证可用：写之前留一份（[BackupRestoreTransaction.Receipt]），布局加载或方案部署失败就整份退回去。
+     * fork：恢复成功后把备份里的密钥明文重新加密写回（Keystore 密文跨安装不可解）。
+     */
     suspend fun importBackup(context: Context, bytes: ByteArray): Result<Unit> {
-        restoreArchive(context, bytes).onFailure { return Result.failure(it) }
-        // Keystore 密文跨安装不可解，密钥先用备份里的明文重新加密写回
-        runCatching { applySecrets(context, secretsFrom(bytes)) }
-            .onFailure { Log.w(TAG, "restore secrets failed", it) }
-        // 剪贴板记录合并进来，已有的不重复；这一步失败不算恢复失败。
+        val receipt = restoreArchiveKeepingUndo(context, bytes).getOrElse { return Result.failure(it) }
+        val reloadFailure = runCatching { reloadAfterRestore(context) }.exceptionOrNull()
+        val deployed = reloadFailure == null &&
+            runCatching { com.kingzcheung.xime.rime.RimeConfigHelper.redeploy(context) }.getOrDefault(false)
+        if (reloadFailure == null && deployed) {
+            receipt.discard()
+            runCatching { applySecrets(context, secretsFrom(bytes)) }
+                .onFailure { Log.w(TAG, "restore secrets failed", it) }
+            mergeClipboardAfterRestore(context, bytes)
+            return Result.success(Unit)
+        }
+        val why = reloadFailure?.let { "布局或按键配置加载失败：${it.message ?: it.javaClass.simpleName}" } ?: "输入方案重新部署失败"
+        Log.w(TAG, "restore rolled back: $why", reloadFailure)
+        val undone = com.kingzcheung.xime.rime.RimeEngine.getInstance().restoreUserData { receipt.rollback() }
+        val rollbackReloadOk = runCatching { reloadAfterRestore(context) }
+            .onFailure { Log.w(TAG, "reload after rollback failed", it) }
+            .isSuccess
+        val rollbackDeployed = rollbackReloadOk &&
+            runCatching { com.kingzcheung.xime.rime.RimeConfigHelper.redeploy(context) }
+                .onFailure { Log.w(TAG, "redeploy after rollback failed", it) }
+                .getOrDefault(false)
+        return Result.failure(Exception(rollbackFailureMessage(why, undone, rollbackDeployed)))
+    }
+
+    internal fun rollbackFailureMessage(why: String, undone: Result<Unit>, rollbackDeployed: Boolean): String = when {
+        undone.isFailure -> "恢复失败（$why），退回恢复前的设置也没成功：${undone.exceptionOrNull()?.message ?: "未知错误"}"
+        rollbackDeployed -> "恢复失败（$why），已退回恢复前的设置，键盘照旧可用"
+        else -> "恢复失败（$why），已退回恢复前的设置，但输入方案重新部署未完成，请重启输入法或手动重新部署"
+    }
+
+    /** 恢复后重新加载布局、双拼方案与按键配置（上游 12-13 P0 门禁的一环）。 */
+    private fun reloadAfterRestore(context: Context) {
+        com.kingzcheung.xime.association.DirectWordLearning.clearCache()
+        CustomKeyboardLayouts.load(context)
+        // 自定义双拼只备份键位表，方案文件按它重新生成。
+        DoublePinyinSchemes.install(context, SchemaManager.getRimeDir(context))
+        KeysConfigHelper.loadConfig(context)
+    }
+
+    /** 剪贴板记录、打字统计合并进来，已有的不重复；这一步失败不算恢复失败。只在恢复成功后做（合并的记录退不回去）。 */
+    private suspend fun mergeClipboardAfterRestore(context: Context, bytes: ByteArray) {
         runCatching {
             clipboardEntry(bytes)?.let { json ->
                 com.kingzcheung.xime.clipboard.ClipboardManager.getInstance(context)
                     .importItems(com.kingzcheung.xime.clipboard.ClipboardImport.parse(json))
             }
         }.onFailure { Log.w(TAG, "restore clipboard failed", it) }
-        val reloadFailure = runCatching {
-            CustomKeyboardLayouts.load(context)
-            // 自定义双拼只备份键位表，方案文件按它重新生成。
-            DoublePinyinSchemes.install(context, SchemaManager.getRimeDir(context))
-            KeysConfigHelper.loadConfig(context)
-        }.exceptionOrNull()
-        if (reloadFailure != null) {
-            Log.w(TAG, "reload layouts or key config after restore failed", reloadFailure)
-            return Result.failure(Exception("备份文件已写入，但布局或按键配置加载失败：${reloadFailure.message ?: reloadFailure.javaClass.simpleName}"))
-        }
-        val deployed = runCatching { com.kingzcheung.xime.rime.RimeConfigHelper.redeploy(context) }.getOrDefault(false)
-        return if (deployed) Result.success(Unit)
-        else Result.failure(Exception("设置已恢复，但输入方案重新部署失败，请在方案设置中重新部署"))
+        // 打字统计合并进现在的（不覆盖，重装后新打的不丢）；这一步失败也不算恢复失败。
+        runCatching {
+            typingStatsEntry(bytes)?.let { com.kingzcheung.xime.stats.TypingStats.restoreBackup(context, it) }
+        }.onFailure { Log.w(TAG, "restore typing stats failed", it) }
+    }
+
+    /** 和 [restoreArchive] 一样写进去，但留着写之前的文件和设置，调用方确认能用了再 [BackupRestoreTransaction.Receipt.discard]。 */
+    internal fun restoreArchiveKeepingUndo(context: Context, bytes: ByteArray): Result<BackupRestoreTransaction.Receipt> {
+        val filesDir = context.filesDir
+        val store = preferenceStore(context)
+        var receipt: BackupRestoreTransaction.Receipt? = null
+        return com.kingzcheung.xime.rime.RimeEngine.getInstance().restoreUserData {
+            BackupRestoreTransaction.begin(filesDir, store, bytes).map { receipt = it }
+        }.map { receipt ?: error("恢复没有留下回退记录") }
+            .onFailure { e -> Log.e(TAG, "restoreArchiveKeepingUndo failed", e) }
     }
 
     internal fun preferenceStore(context: Context): BackupPreferenceStore = object : BackupPreferenceStore {

@@ -49,6 +49,14 @@ internal class InlineSuggestionKey(val suggestion: InlineSuggestion) {
 internal const val MAX_INLINE_SUGGESTION_SPECS = 9
 internal const val INLINE_FOCUS_SETTLE_MS = 1500L
 
+/**
+ * 一条自动填充建议 inflate 时一边（宽或高，像素）要给的大小：落在这条建议自己的规格 [min]..[max] 里，
+ * 系统才不抛 IllegalArgumentException（#1056 #989：平板/调过高度的候选栏不是 44dp，点账号框输入法就崩）。
+ * WRAP_CONTENT（-2）系统照收，原样返回；规格反了（max < min）按 min。
+ */
+internal fun fitInlineSuggestionSide(actual: Int, min: Int, max: Int): Int =
+    if (actual == android.view.ViewGroup.LayoutParams.WRAP_CONTENT) actual else actual.coerceIn(min, maxOf(min, max))
+
 internal object InlineSuggestionViews {
     // Android 14+ 上 InlineSuggestion.inflate() 会修改参与自身 hashCode() 的内部字段（#834/#920）；
     // 必须按实例引用身份作为键，否则异步 inflate 回调及重组读取会因哈希变化而丢失已生成的视图。
@@ -56,21 +64,22 @@ internal object InlineSuggestionViews {
     // Compose AndroidView 挂载时会用自己的 LayoutParams(-1/-2) 覆盖 contentView.layoutParams，
     // 必须在 inflate 回调第一时间记下系统报来的真实像素宽度，避免重组后丢失宽度变成占满整行或 0 宽。
     val widths = mutableStateMapOf<InlineSuggestionKey, Int>()
+    /** 向系统要的高度（像素，已夹进这条建议的规格）。候选栏比 44dp 高时比格子矮，显示时靠它上下居中。 */
+    private val heights = mutableStateMapOf<InlineSuggestionKey, Int>()
 
-    /**
-     * fork：只用来显示的保留缓存。inflate 回调到达时目标建议可能已被 clear()/retain() 移出 [views]
-     * （16:08 日志：size=1 → tick=1 重组 → view 仍 false，就是回调被 containsKey 挡住）。
-     * 这里无条件收下视图，Compose 侧 views 取不到时再从 retained 取。
-     */
-    val retained = mutableStateMapOf<InlineSuggestion, InlineContentView?>()
+    /** 这条建议实际要到的高度（像素）；还没要过是 null。 */
+    fun inflatedHeightPx(suggestion: Any?): Int? = (suggestion as? InlineSuggestion)?.let { heights[InlineSuggestionKey(it)] }
 
-    /**
-     * 曾经 inflate 过的对象。系统可能把同一个 InlineSuggestion 实例在建议刷新后再交回来，
-     * 而此时 [views] 已被 release 清掉；再 inflate 一次就会抛 Already called #inflate()。
-     * 这里用弱引用集合记一辈子，宁可这一条建议不显示，也不能让输入法崩。
-     */
-    private val inflated: MutableSet<InlineSuggestion> =
-        java.util.Collections.newSetFromMap(java.util.WeakHashMap<InlineSuggestion, Boolean>())
+    operator fun get(suggestion: InlineSuggestion): InlineContentView? =
+        views[InlineSuggestionKey(suggestion)]
+
+    fun contains(suggestion: InlineSuggestion): Boolean =
+        views.containsKey(InlineSuggestionKey(suggestion))
+
+    fun exactWidthPx(suggestion: InlineSuggestion): Int? {
+        val key = InlineSuggestionKey(suggestion)
+        return widths[key] ?: views[key]?.layoutParams?.width?.takeIf { it > 0 }
+    }
 
     /**
      * 候选栏现在的样子，由键盘报上来（[CandidateBar] 每次重组时更新）；下次向系统要建议时按它画胶囊。
@@ -85,17 +94,6 @@ internal object InlineSuggestionViews {
     private val inflateExecutor: Executor =
         Executor { command -> Handler(Looper.getMainLooper()).post(command) }
 
-    operator fun get(suggestion: InlineSuggestion): InlineContentView? =
-        views[InlineSuggestionKey(suggestion)] ?: retained[suggestion]
-
-    fun contains(suggestion: InlineSuggestion): Boolean =
-        views.containsKey(InlineSuggestionKey(suggestion)) || retained.containsKey(suggestion)
-
-    fun exactWidthPx(suggestion: InlineSuggestion): Int? {
-        val key = InlineSuggestionKey(suggestion)
-        return widths[key] ?: views[key]?.layoutParams?.width?.takeIf { it > 0 }
-    }
-
     /**
      * 这条建议向系统要好后的宽度（像素）：优先取 inflate 完成时记下的真实像素宽；
      * 还没要好是 null，宽度为 WRAP_CONTENT 等非正数时使用 [fallbackWidthPx]（未给则按 [Int.MAX_VALUE] 单独占页）。
@@ -103,7 +101,7 @@ internal object InlineSuggestionViews {
     fun inflatedWidth(suggestion: Any?, fallbackWidthPx: Int = 0): Int? {
         val real = suggestion as? InlineSuggestion ?: return null
         val key = InlineSuggestionKey(real)
-        val view = views[key] ?: retained[real] ?: return null
+        val view = views[key] ?: return null
         return widths[key]
             ?: view.layoutParams?.width?.takeIf { it > 0 }
             ?: fallbackWidthPx.takeIf { it > 0 }
@@ -113,84 +111,79 @@ internal object InlineSuggestionViews {
     @RequiresApi(Build.VERSION_CODES.R)
     fun inflate(suggestion: InlineSuggestion, context: Context, size: Size, onReady: (() -> Unit)? = null) {
         val key = InlineSuggestionKey(suggestion)
-        // inflate 只能对同一个对象调用一次：并发调用或系统复用同一实例时直接跳过
-        synchronized(views) {
-            if (views.containsKey(key) || !inflated.add(suggestion)) {
-                Log.i("InlineSuggestionView", "skip inflate key=${System.identityHashCode(suggestion)}")
-                onReady?.invoke()
-                return
-            }
-            // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
-            views[key] = null
-        }
+        if (views.containsKey(key)) { onReady?.invoke(); return }
+        // null 表示已向系统请求。撤下建议时会移除此项，迟到的回调不能把它加回来。
+        views[key] = null
+        // 系统要求 inflate 的大小落在请求时给的规格里（高 44dp），超出直接抛 IllegalArgumentException 把输入法带崩
+        // （1.16.11 #1056：调过候选栏高度或平板横屏时候选栏不是 44dp，「size is neither between min:110x110 and max:2213x110」）。
+        // 高度夹到这条建议自己的规格里；还是不行就不显示这一条，不崩。
+        // 宽也夹（窄的悬浮小窗、分体时比 min 窄同样会抛）；WRAP_CONTENT 系统本来就收，原样给。
+        val fitted = runCatching { suggestion.info.inlinePresentationSpec }.getOrNull()?.let { spec ->
+            Size(fitInlineSuggestionSide(size.width, spec.minSize.width, spec.maxSize.width),
+                fitInlineSuggestionSide(size.height, spec.minSize.height, spec.maxSize.height))
+        } ?: size
         try {
-            suggestion.inflate(context, size, inflateExecutor) { contentView ->
-                // fork：回调可能晚于 clear()/retain() 到达。只有目标建议此刻仍在 views 里（说明它还在
-                // 当前建议列表中）才收下；已经撤下的建议不能靠迟到的回调重新挂上，否则 contains() 会
-                // 一直为真、撤下的胶囊又冒出来（上游 InlineSuggestionLifecycleTest 门禁即此条）。
-                if (contentView == null) {
-                    views.remove(key)
-                    widths.remove(key)
-                    onReady?.invoke()
-                    return@inflate
-                }
-                if (!views.containsKey(key)) {
-                    Log.i("InlineSuggestionView", "drop late view key=${System.identityHashCode(suggestion)}")
-                    onReady?.invoke()
-                    return@inflate
-                }
-                retained[suggestion] = contentView
-                views[key] = contentView
-                val intrinsic = contentView.layoutParams?.width?.takeIf { it > 0 }
-                    ?: contentView.measuredWidth.takeIf { it > 0 }
-                if (intrinsic != null) {
-                    widths[key] = intrinsic
-                } else {
-                    runCatching {
-                        contentView.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
-                            val measured = (right - left).takeIf { it > 0 }
-                            if (measured != null && widths[key] == null && views.containsKey(key)) {
-                                widths[key] = measured
-                            }
+            inflateFitted(suggestion, context, fitted, key, onReady)
+            heights[key] = fitted.height
+        } catch (e: IllegalArgumentException) {
+            android.util.Log.w("InlineSuggestion", "inflate rejected size $fitted: ${e.message}")
+            views.remove(key)
+            widths.remove(key)
+            heights.remove(key)
+            onReady?.invoke()
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun inflateFitted(suggestion: InlineSuggestion, context: Context, size: Size, key: InlineSuggestionKey,
+                              onReady: (() -> Unit)? = null) {
+        suggestion.inflate(context, size, inflateExecutor) { contentView ->
+            if (!views.containsKey(key)) { onReady?.invoke(); return@inflate }
+            if (contentView == null) {
+                views.remove(key)
+                widths.remove(key)
+                onReady?.invoke()
+                return@inflate
+            }
+            val intrinsic = contentView.layoutParams?.width?.takeIf { it > 0 }
+                ?: contentView.measuredWidth.takeIf { it > 0 }
+            if (intrinsic != null) {
+                widths[key] = intrinsic
+            } else {
+                runCatching {
+                    contentView.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
+                        val measured = (right - left).takeIf { it > 0 }
+                        if (measured != null && widths[key] == null && views.containsKey(key)) {
+                            widths[key] = measured
                         }
                     }
                 }
-                // SnapshotStateMap 的写入不一定会让这里立刻重组，交给调用方自己刷新一次
-                onReady?.invoke()
             }
-        } catch (e: IllegalStateException) {
-            Log.w("InlineSuggestionView", "inflate already called key=${System.identityHashCode(suggestion)}", e)
-            synchronized(views) { views.remove(key) }
-        } catch (t: Throwable) {
-            Log.e("InlineSuggestionView", "inflate failed key=${System.identityHashCode(suggestion)}", t)
-            synchronized(views) { views.remove(key) }
+            views[key] = contentView
+            // fork：调用方（InlineSuggestionView 的 readyTick）靠这个回调触发一次重组，把刚 inflate 好的视图挂上屏。
+            onReady?.invoke()
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun retain(keep: Collection<InlineSuggestion>) {
         val keepSet = keep.mapTo(HashSet()) { InlineSuggestionKey(it) }
-        // fork：保活只发生在 inflate 回调迟到的那一瞬（见 inflate 里的判断）；建议被系统收走时
-        // 必须立刻释放，否则 retain(emptyList()) 之后 contains() 仍为真，撤下的胶囊会残留。
         views.keys.filter { it !in keepSet }.forEach { release(it) }
-        retained.keys.filter { InlineSuggestionKey(it) !in keepSet }.forEach { retained.remove(it) }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun releaseAll() {
         views.keys.toList().forEach { release(it) }
-        // views 里没有、只在 retained 里留着的孤儿视图也要清掉，否则 contains() 仍会命中已撤下的建议。
-        retained.clear()
         widths.clear()
+        heights.clear()
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun release(key: InlineSuggestionKey) {
         widths.remove(key)
-        val view = views.remove(key) ?: retained.remove(key.suggestion)
-        retained.remove(key.suggestion)
-        view?.surfaceControl?.let { sc ->
-            runCatching { SurfaceControl.Transaction().reparent(sc, null).apply() }
+        heights.remove(key)
+        views.remove(key)?.surfaceControl?.let { sc ->
+            SurfaceControl.Transaction().reparent(sc, null).apply()
         }
     }
 }
@@ -286,7 +279,6 @@ class InlineSuggestionManager(
             InlineSuggestionsRequest.Builder(List(MAX_INLINE_SUGGESTION_SPECS) { spec })
                 .setMaxSuggestionCount(MAX_INLINE_SUGGESTION_SPECS)
                 .build()
-                .also { Log.i("InlineSuggestionManager", "request built maxChipWidth=$maxChipWidth") }
         } catch (e: Throwable) {
             Log.w("InlineSuggestionManager", "onCreateInlineSuggestionsRequest failed", e)
             null
@@ -295,7 +287,6 @@ class InlineSuggestionManager(
 
     @RequiresApi(Build.VERSION_CODES.R)
     fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
-        Log.i("InlineSuggestionManager", "onInlineSuggestionsResponse size=${response.inlineSuggestions.size}")
         isAvailable = true
         val newSuggestions = response.inlineSuggestions
         if (newSuggestions.isEmpty()) {

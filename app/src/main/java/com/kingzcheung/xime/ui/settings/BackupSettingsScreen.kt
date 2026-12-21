@@ -194,16 +194,13 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
         busyOp = "import"
         message = null
         scope.launch {
-            val probeBytes = withContext(Dispatchers.IO) {
+            // 先认是不是那两种 JSON 备份：循环读满，不限 64 KB（12-13 P0 排查：大一点的按键/跨端备份以前认不出）。
+            val jsonKind = withContext(Dispatchers.IO) {
                 runCatching {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        val head = ByteArray(64 * 1024)
-                        val n = input.read(head)
-                        if (n > 0) head.copyOf(n) else ByteArray(0)
-                    }
+                    context.contentResolver.openInputStream(uri)?.use { input -> BackupManager.probeJsonBackupKind(input) }
                 }.getOrNull()
             }
-            if (probeBytes != null && probeBytes.size < 64 * 1024 && BackupManager.isKeySettingsBackupJson(probeBytes)) {
+            if (jsonKind == KeySettingsBackup.FORMAT) {
                 val keyResult = runCatching { withContext(Dispatchers.IO) { KeySettingsBackup.readFrom(context, uri) } }
                 busyOp = null
                 keyResult.fold(
@@ -217,7 +214,7 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
                 )
                 return@launch
             }
-            if (probeBytes != null && probeBytes.size < 64 * 1024 && BackupManager.isPortableBackupJson(probeBytes)) {
+            if (jsonKind == BackupManager.PORTABLE_JSON_KIND) {
                 val portableResult = runCatching { withContext(Dispatchers.IO) { PortableBackupIO.read(context, uri) } }
                 busyOp = null
                 portableResult.fold(
@@ -243,7 +240,7 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
     pendingImport?.let { inspection ->
         val detail = buildString {
             append("备份版本：").append(inspection.versionName.ifBlank { "未知" })
-            append("\n设置和词库会覆盖现在的，剪贴板记录会合并。")
+            append("\n设置和词库会覆盖现在的，剪贴板记录和打字统计会合并。")
             if (inspection.assets) append("\n这份备份还包含插件与模型，恢复后会一并写回。")
         }
         AlertDialog(
@@ -335,9 +332,9 @@ fun BackupSettingsContent(onBack: () -> Unit, onOpenWebDav: () -> Unit = {}) {
                         text = if (includeSecrets) {
                             "密钥会以明文随包导出：恢复后自动重新加密写回，卸载重装也不用重填。备份文件不要外传。"
                         } else if (includeAssets) {
-                            "完整备份会包含设置、主题、布局、词库、剪贴板、插件与模型，恢复后逐项写回。"
+                            "完整备份会包含设置、主题、布局、词库、剪贴板、打字统计、插件与模型，恢复后逐项写回。"
                         } else {
-                            "手机 ZIP 备份总会包含设置、主题、布局和固定的剪贴板记录。勾选上面的完整备份才会带插件与模型。"
+                            "手机 ZIP 备份总会包含设置、主题、布局、打字统计和固定的剪贴板记录。勾选上面的完整备份才会带插件与模型。"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.outline,
