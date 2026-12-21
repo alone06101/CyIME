@@ -113,9 +113,7 @@ android {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
             it.maxHeapSize = "2g"
-            // fork：SymbolEditorVariantsRenderTest / KeysStayPutWhenComposingStartsTest 隔离跑全绿、
-            // 全量跑稳定失败（同 JVM 全局状态污染；forkEvery=16 仍复现），改用每类一个新 JVM。
-            it.forkEvery = 1L
+            it.forkEvery = 80L
         }
     }
 
