@@ -427,7 +427,38 @@ object BackupManager {
         detectJsonBackupKind(bytes) == KeySettingsBackup.FORMAT
 
     internal fun isPortableBackupJson(bytes: ByteArray): Boolean =
-        detectJsonBackupKind(bytes) == "cyime-portable"
+        detectJsonBackupKind(bytes) == PORTABLE_JSON_KIND
+
+    /** 「跨端备份（JSON）」的类型名（[detectJsonBackupKind]）。 */
+    internal const val PORTABLE_JSON_KIND = "cyime-portable"
+
+    /**
+     * 用户在「从备份恢复」里选的文件是不是那两种 JSON 备份（[KeySettingsBackup.FORMAT] / [PORTABLE_JSON_KIND]）；手机 ZIP 备份或认不出时 null。
+     * 上游 12-13 P0：以前只读一次 read()、只认 64 KB 以内的 JSON，大一点的按键备份、跨端备份不会自动分流。
+     * 这里循环读满：开头是 ZIP（PK）立刻停；不是 `{` 开头的也立刻停；是 JSON 就读到 [PortableBackup.MAX_BYTES] 为止。
+     */
+    internal fun probeJsonBackupKind(input: java.io.InputStream): String? {
+        val head = readUpTo(input, 4)
+        if (head.size >= 2 && head[0] == 'P'.code.toByte() && head[1] == 'K'.code.toByte()) return null
+        val first = head.firstOrNull { it != ' '.code.toByte() && it != '\n'.code.toByte() && it != '\r'.code.toByte() &&
+            it != '\t'.code.toByte() && it != 0xEF.toByte() && it != 0xBB.toByte() && it != 0xBF.toByte() }
+        if (first != null && first != '{'.code.toByte()) return null
+        val all = head + readUpTo(input, PortableBackup.MAX_BYTES - head.size + 1)
+        if (all.size > PortableBackup.MAX_BYTES) return null
+        return detectJsonBackupKind(all)
+    }
+
+    /** 读到 [limit] 字节或读完为止；read() 一次不保证读满，要循环。 */
+    internal fun readUpTo(input: java.io.InputStream, limit: Int): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(64 * 1024)
+        while (out.size() < limit) {
+            val read = input.read(chunk, 0, minOf(chunk.size, limit - out.size()))
+            if (read < 0) break
+            out.write(chunk, 0, read)
+        }
+        return out.toByteArray()
+    }
 
     private fun detectJsonBackupKind(bytes: ByteArray): String? {
         if (bytes.isEmpty() || bytes.size > PortableBackup.MAX_BYTES) return null
@@ -439,7 +470,7 @@ object BackupManager {
             val root = org.json.JSONObject(bytes.toString(Charsets.UTF_8))
             when {
                 root.optString("format") == KeySettingsBackup.FORMAT -> KeySettingsBackup.FORMAT
-                root.has("schema") && root.has("phrases") -> "cyime-portable"
+                root.has("schema") && root.has("phrases") -> PORTABLE_JSON_KIND
                 else -> null
             }
         }.getOrNull()
@@ -448,7 +479,7 @@ object BackupManager {
     internal fun unrecognizedBackupMessage(bytes: ByteArray, downloaded: Boolean = false): String = when (detectJsonBackupKind(bytes)) {
         KeySettingsBackup.FORMAT ->
             "所选文件是「自定义按键备份」（.cyime-keys.json），请使用下方「自定义按键备份 → 导入按键」恢复"
-        "cyime-portable" ->
+        PORTABLE_JSON_KIND ->
             "所选文件是「跨端备份（JSON）」，请使用下方「跨端备份（JSON） → 导入 JSON」恢复"
         else -> if (downloaded) "此文件不是有效的 CyIME 备份" else "所选文件不是 CyIME 备份"
     }
