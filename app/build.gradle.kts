@@ -113,7 +113,9 @@ android {
         unitTests.isIncludeAndroidResources = true
         unitTests.all {
             it.maxHeapSize = "2g"
-            it.forkEvery = 80L
+            // fork：隔离运行 3 个 compose 计数用例时全绿、全量跑时稳定失败（同 JVM 全局状态污染），
+            // 把 JVM 复用从 80 个类降到 16 个类，让这类用例更容易落在干净的 JVM 里。
+            it.forkEvery = 16L
         }
     }
 
