@@ -93,6 +93,8 @@ class P0SafetyAuditTest {
                 // 「导出快照与临时数据」只删 DEV_EXPORT_ENTRIES 写明的几样（P0 0002，取代 exportTarget 那一版）
                 "target.deleteRecursively()"),
             "com/kingzcheung/xime/settings/XimeIndexSource.kt" to listOf("schemeDir.deleteRecursively()"),
+            // fork：万象更新的回滚快照建在 context.cacheDir/wanxiang-rollback-<ts>，只删这个自己的暂存目录
+            "com/kingzcheung/xime/settings/WanxiangUpdate.kt" to listOf("snapshot.dir.deleteRecursively()"),
             "com/kingzcheung/xime/speech/AsrModelManager.kt" to listOf("ModelStorage.getModelDir(context, it).deleteRecursively()"),
             "com/kingzcheung/xime/speech/OptimizedEncoder.kt" to listOf("cacheDir(context, modelId).deleteRecursively()"),
             "com/kingzcheung/xime/ui/settings/RimeFileBrowserScreen.kt" to listOf("file.deleteRecursively()"),

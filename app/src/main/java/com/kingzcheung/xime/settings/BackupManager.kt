@@ -237,6 +237,8 @@ object BackupManager {
         return relative.endsWith(".userdb.txt") ||
             (relative.startsWith("custom_phrase") && relative.endsWith(".txt")) ||
             relative == "cyime_pins.txt" || relative == EnglishWordMemory.FILE_NAME || relative == EnglishWordMemory.DEMOTED_FILE_NAME ||
+            // 删掉的现算整句（同一串编码不再首选，SentenceBlockList）
+            relative == SentenceBlockList.FILE_NAME ||
             // 设置页「删掉的候选」：旧版本长按删掉、现在还屏蔽着的候选（九键、26 键各一份）
             relative == "t9-suppressed-v1.txt" || relative == "cyime-hidden-candidates.txt" ||
             // 补充词库生成的 user_cyime_cells_* 由补充词库设置重建，不算个人词库
@@ -276,10 +278,27 @@ object BackupManager {
         return result.sortedBy { it.first }
     }
 
+    /**
+     * 底部位置、留白、调低和键盘量到的底部诊断是按这台机器的导航方式和屏幕定的：导出不写，导入不覆盖。
+     * 横竖屏分开记的值带 `@portrait`/`@landscape` 后缀，一起算。
+     */
+    private val BOTTOM_CALIBRATION_KEYS = setOf(
+        SettingsPreferences.KEY_KEYBOARD_BOTTOM_PADDING_DP,
+        SettingsPreferences.KEY_KEYBOARD_BOTTOM_LOWERING_DP,
+        SettingsPreferences.KEY_KEYBOARD_BOTTOM_EDGE_LOWERING_DP,
+        SettingsPreferences.KEY_KEYBOARD_BOTTOM_LOWERING_LIMIT_DP,
+        SettingsPreferences.KEY_KEYBOARD_BOTTOM_DIAGNOSTIC,
+        SettingsPreferences.KEY_KEYBOARD_BOTTOM_POSITION,
+        SettingsPreferences.KEY_EDGE_TO_EDGE_KEYBOARD,
+    )
+
+    internal fun isBottomCalibrationKey(key: String): Boolean =
+        key.substringBefore('@') in BOTTOM_CALIBRATION_KEYS
+
     internal fun stripDeviceState(json: String): String {
         val root = org.json.JSONObject(json)
         root.keys().asSequence().toList()
-            .filter { it in DEVICE_STATE_KEYS || it.startsWith("device_") }
+            .filter { it in DEVICE_STATE_KEYS || it.startsWith("device_") || isBottomCalibrationKey(it) }
             .forEach { root.remove(it) }
         return root.toString()
     }
@@ -573,11 +592,14 @@ object BackupManager {
                 else -> json
             }
             val removeKeys = if (replaceKeyPrefs && name == PREFS_NAME_SETTINGS && !replace) {
-                prefs.all.keys.filter(KeySettingsBackup::owns).toSet()
+                KeySettingsBackup.replacedKeys(prefs.all.keys, parsePrefs(data).keys)
             } else {
                 emptySet()
             }
             restorePrefsJson(prefs, data, replace, removeKeys)
+            if (name == PREFS_NAME_SETTINGS) {
+                com.kingzcheung.xime.association.DirectWordLearning.clearCache()
+            }
         }
     }
 

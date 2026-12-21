@@ -126,6 +126,8 @@ class SettingsEffectGateTest {
         val exempt = mapOf(
             "backup_include_personal" to "备份页「包含词库和学习记录」：只在备份页、WebDAV 页点备份时用，备份就在设置页里做",
             "backup_include_clipboard_history" to "备份页「包含剪贴板历史」：同上",
+            "backup_include_assets" to "fork 备份页「完整备份（含插件与模型）」：只在备份页/WebDAV 点备份时读，键盘运行时不读",
+            "backup_include_secrets" to "fork 备份页「含密钥（重装后不用重填）」：同上",
             "launch_ad_easter_egg" to "关于页的开屏彩蛋：只在设置 App 自己打开时用",
             "schema_import_warning_dismissed" to "方案页导入提示「不再提示」：只管设置页这一条提示",
             "device_model_defaults_tier" to "机型默认档位的记录（设置页、新手页写），性能档位由耗电线程的补丁处理（低配=中配）",
