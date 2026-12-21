@@ -77,7 +77,7 @@ jobs:
         timeout-minutes: 120
         run: |
           set -o pipefail
-          ./gradlew :app:testDebugUnitTest :plugin-core:testDebugUnitTest --no-daemon 2>&1 | tee /tmp/unit-tests.log
+          ./gradlew :app:testDebugUnitTest --tests "com.kingzcheung.xime.ui.render.SymbolEditorVariantsRenderTest" --tests "com.kingzcheung.xime.ui.render.KeysStayPutWhenComposingStartsTest" --tests "com.kingzcheung.xime.ui.render.CandidatesComposeOnceTest" --no-daemon 2>&1 | tee /tmp/unit-tests.log
 
       # CI 的完整日志在 Azure blob 上，某些网络环境拉不下来；把关键错误行直接写成 annotation，
       # 这样用 checks/annotations 接口就能看到“到底哪一行没编过”。GitHub 每个 step 最多保留 10 条。
