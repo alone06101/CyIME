@@ -778,11 +778,11 @@ object KeysConfigHelper {
      *
      * 绑定只在 [loadConfig] 里由 xime.yaml / xime.custom.yaml 写入，是进程级状态；
      * 其他用例（如 [CyimeResearchPresetTest]）会加载绑定，若先于"未声明即不识别"的断言执行，
-     * 断言就会随用例执行顺序变红。需要"未加载绑定"场景的用例先调用本方法。
+     * 断言就会随用例执行顺序变红。需要"未加载绑定"场景的用例先调用本方法；[loaded]：文件读到了、里面一条声明也没有。
      */
-    internal fun clearSchemaBindingsForTest() {
+    internal fun clearSchemaBindingsForTest(loaded: Boolean = false) {
         _schemaSectionBindings = emptyMap()
-        hasLoadedLayoutBindings = false
+        hasLoadedLayoutBindings = loaded
         semicolonOnShift = false
         qwertySemicolonKey = false
     }

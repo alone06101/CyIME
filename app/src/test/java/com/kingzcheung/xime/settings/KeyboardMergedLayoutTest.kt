@@ -171,13 +171,22 @@ class KeyboardMergedLayoutTest {
         // KeysConfigLayoutReloadTest）会通过 loadConfig 写入它；这里显式清空，
         // 断言的才是"识别只能来自 schemas 声明"，而不是用例执行顺序。
         KeysConfigHelper.clearSchemaBindingsForTest()
-        // 单测环境未加载绑定（无 Context），任何 id（含内置 t9_pinyin/stroke/handwriting）
-        // 都不应被识别为九键/笔画/手写——识别只能来自 schemas 声明
-        assertFalse(isT9Schema("t9_pinyin"))
+        // 键位文件还没读到（刚启动的第一帧）：内置方案先用自己的布局，不闪一下 26 键（1.16.14）；不认识的仍不按 id 猜。
+        assertTrue(isT9Schema("t9_pinyin"))
+        assertTrue(isStrokeSchema("stroke"))
+        assertTrue(isHandwritingSchema("handwriting"))
         assertFalse(isT9Schema("wanxiang_t9"))
-        assertFalse(isStrokeSchema("stroke"))
-        assertFalse(isHandwritingSchema("handwriting"))
-        assertFalse(isT9Schema(""))
+        // 键位文件读到了、里面没有声明：任何 id（含内置的）都不识别为九键/笔画/手写——识别只能来自 schemas 声明
+        KeysConfigHelper.clearSchemaBindingsForTest(loaded = true)
+        try {
+            assertFalse(isT9Schema("t9_pinyin"))
+            assertFalse(isT9Schema("wanxiang_t9"))
+            assertFalse(isStrokeSchema("stroke"))
+            assertFalse(isHandwritingSchema("handwriting"))
+            assertFalse(isT9Schema(""))
+        } finally {
+            KeysConfigHelper.clearSchemaBindingsForTest()
+        }
     }
 
     @Test

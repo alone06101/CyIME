@@ -171,7 +171,7 @@ models:
             mirrors:
               - "https://github.com/Cyletix/CyIME/releases/download/models/ochwpro-v1.0-char_index.json"
   - id: handwriting-chinese-neural
-    name: 中文手写增强模型（CyInk-Zh）
+    name: 手写增强模型 · 中文（CyInk-Zh）
     category: handwriting
     versions:
       - version: v3.1

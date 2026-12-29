@@ -57,7 +57,7 @@ class KeyFeedbackRenderTest {
                 }
             }
         }
-        val key = rule.onNodeWithText("A", useUnmergedTree = true)
+        val key = rule.onNodeWithText("Q", useUnmergedTree = true)
         fun frame(name: String): Bitmap {
             rule.waitForIdle()
             val rect = key.fetchSemanticsNode().boundsInWindow

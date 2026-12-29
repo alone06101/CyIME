@@ -69,7 +69,10 @@ class MenuSwipeBackTest {
         rule.onRoot().performTouchInput { edgeSwipe() }
         rule.onNodeWithText(rule.activity.getString(R.string.settings_title)).assertIsDisplayed()
         shot("settings-returned")
-        rule.onRoot().performTouchInput { edgeSwipe() }
+        // 首页上再划一次，还停在首页。划在标题那一行：下面是一排能点的卡片，手指没划出那一张就算点了它，
+        // 而卡片会挪（别的测试留下「整句模型还没装好」时多一行，2026-12-29 开进了模型管理）。
+        val title = rule.onNodeWithText(rule.activity.getString(R.string.settings_title)).fetchSemanticsNode().boundsInRoot.center.y
+        rule.onRoot().performTouchInput { swipe(Offset(width * .87f, title), Offset(width * .32f, title - 5f), 380) }
         rule.onNodeWithText(rule.activity.getString(R.string.settings_title)).assertIsDisplayed()
     }
 

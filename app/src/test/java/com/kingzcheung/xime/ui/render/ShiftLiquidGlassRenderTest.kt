@@ -61,14 +61,16 @@ class ShiftLiquidGlassRenderTest {
 
     private fun Bitmap.lum(x: Int, y: Int): Float = Color(getPixel(x, y)).luminance()
 
-    /** 上沿往下 0~3 像素里最亮的一点，减去键中间的亮度：有亮边时明显大于 0。 */
+    /** 上沿往下 0~3 像素里最亮的一点，减去键面的亮度（取中间偏左，躲开图标和字）：有亮边时明显大于 0。 */
     private fun rim(full: Bitmap, tag: String): Float {
         val b = rule.onNodeWithTag(tag, useUnmergedTree = true).fetchSemanticsNode().boundsInWindow
         val x = b.center.x.roundToInt()
         val top = b.top.roundToInt()
         // 键帽有视觉内边距，从外框上沿往下找第一段亮边。
         val edge = (top..top + (b.height / 4).roundToInt()).maxOf { full.lum(x, it) }
-        return edge - full.lum(x, b.center.y.roundToInt())
+        val face = full.lum((b.left + b.width * .16f).roundToInt(), b.center.y.roundToInt())
+        println("$tag edge=$edge face=$face center=${full.lum(x, b.center.y.roundToInt())}")
+        return edge - face
     }
 
     @Test fun shiftGetsTheSameRimAsLetterKeys() {

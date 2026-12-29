@@ -41,7 +41,7 @@ object BuiltinModelCatalog {
                 )))),
         // 中文神经手写增强（可选下载，不替换默认 ochwpro）：CyInk-Zh v3.1 2D 笔顺无关骨干 + 轻量边界切分网络 + 8,555 字/13 万双字词频元数据。
         // 训练来源见 NOTICE.txt（Make Me a Hanzi、AnimCJK、CyIME CC0 社区贡献与 ochwpro MIT 蒸馏，零非商用数据）。
-        ModelInfo(com.kingzcheung.xime.handwriting.CyInkZhRecognizer.MODEL_ID, "中文手写增强模型（CyInk-Zh）",
+        ModelInfo(com.kingzcheung.xime.handwriting.CyInkZhRecognizer.MODEL_ID, "手写增强模型 · 中文（CyInk-Zh）",
             "可选增强：免疫倒笔顺并强化双字连写与 8,105 规范字识别；安装后自动启用，删除后回退默认手写模型。", ModelCategory.HANDWRITING,
             versions = listOf(ModelVersion(version = "v3.1", size = "13.2 MB",
                 changelog = "空间条带金字塔 2D 骨干（8,555 类笔顺无关）配双字切分边界网络，倒笔顺与双字连写识别更准。",
