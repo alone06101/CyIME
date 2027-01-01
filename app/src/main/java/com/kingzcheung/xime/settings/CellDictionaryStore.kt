@@ -224,7 +224,7 @@ class CellDictionaryStore(val directory: File) {
      * SCEL and JSON stay at 16 MB and go through [install].
      */
     fun installFile(input: InputStream, annotator: TxtCellDictionary.Annotator? = null): InstalledCellDictionary =
-        installFileMany(input, annotator).first()
+        installFileMany(input, annotator).first() // p0-ok: installFileMany 必返非空：installTextParts 在 total==1 返回 1 条、分片路径 chunks 也非空
 
     fun installFileMany(input: InputStream, annotator: TxtCellDictionary.Annotator? = null): List<InstalledCellDictionary> {
         directory.mkdirs()
