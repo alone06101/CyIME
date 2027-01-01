@@ -130,7 +130,10 @@ object ModelDownloader {
                 downloadAndExtractArchive(context, DownloadMirrors.candidates(context, target.archiveUrl, target.archiveMirrors),
                     staging, onProgress, target.sha256)
             } else {
-                downloadFiles(context, target.files, staging, onProgress)
+                // 候选模型安装后（或安装包自带时）在 rime/ 里，下载过的在 models/ 里：两处都看。
+                val reusable = listOfNotNull(storageDir,
+                    File(context.filesDir, "rime").takeIf { modelInfo.category == ModelCategory.CANDIDATE })
+                downloadFiles(context, target.files, staging, reusable, onProgress)
             }
             validateDownloadedModel(staging, target)
             currentCoroutineContext().ensureActive()
@@ -159,6 +162,7 @@ object ModelDownloader {
         context: Context,
         files: List<ModelFile>,
         targetDir: File,
+        reusable: List<File>,
         onProgress: (ModelDownloadState) -> Unit
     ) {
         val totalFiles = files.size
@@ -166,6 +170,11 @@ object ModelDownloader {
         files.forEachIndexed { index, file ->
             FileLogger.i(TAG, "Downloading ${file.name} (${index + 1}/$totalFiles)")
             val target = modelDownloadFile(targetDir, file.name)
+            if (reuseModelFile(file, reusable, target)) {
+                FileLogger.i(TAG, "${file.name} 手机上已有相同内容，不重新下载")
+                onProgress(ModelDownloadState.Downloading((index + 1f) / totalFiles, 0, -1))
+                return@forEachIndexed
+            }
             val urls = DownloadMirrors.candidates(context, file.downloadUrl, file.mirrors)
             if (urls.isEmpty()) throw IOException("缺少下载地址：${file.name}")
             val modelsRoot = ModelStorage.getModelsRoot(context)

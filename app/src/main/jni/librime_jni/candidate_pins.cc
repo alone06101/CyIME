@@ -1,5 +1,6 @@
 #include "candidate_pins.h"
 #include "emoji_limit.h"
+#include "leading_aux.h"
 #include "sentence_block.h"
 #include <algorithm>
 #include <ctime>
@@ -329,7 +330,7 @@ class ExtraLimitTranslation : public Translation {
   bool source_at_current_ = false;
 };
 
-// 删掉的现算整句（sentence_block.h）：cyime_sentence_block.txt 只由安卓端写，按修改时间和大小缓存，变了才重读。
+// 删掉/降权的候选（sentence_block.h）：cyime_sentence_block.txt 只由安卓端写，按修改时间和大小缓存，变了才重读。
 // Initialize 用和 cyime_pins.txt 同一个用户目录打开它；没打开时什么都不挪。
 sentence_block::BlockFile block_file;
 
@@ -339,12 +340,11 @@ bool ComposedSentence(const an<Candidate>& candidate) {
   return sentence && sentence->components().size() >= 2;
 }
 
-// The menu of a code with blocked sentences: candidates are read until sentence_block::kKeep others are found (or the
-// menu ends); a blocked sentence among them goes after those, the rest follow as they come.
+// The menu of a code with demoted candidates: candidates are read until sentence_block::kKeep others are found (or the
+// menu ends); a demoted candidate (CyLM 1-component sentence, Rime composed sentence, or unlearned dictionary word
+// forgotten on its own code span) goes after those, the rest follow as they come.
 class SentenceBlockTranslation : public Translation {
  public:
-  // `blocked`: the sentences blocked for `code`, the code of the segment; only a candidate spanning that same code
-  // (a sentence of the whole segment, as SentenceBlockList.kt records it) is moved.
   SentenceBlockTranslation(an<Translation> source, const std::string& input, const std::string& code,
                            const std::set<std::string>& blocked)
       : source_(std::move(source)) {
@@ -355,9 +355,13 @@ class SentenceBlockTranslation : public Translation {
       auto candidate = source_->Peek();
       source_->Next();
       if (!candidate) continue;
-      const bool hit = blocked.count(candidate->text()) && candidate->end() > candidate->start() &&
-          candidate->end() <= input.size() && ComposedSentence(candidate) &&
-          sentence_block::NormalizeCode(input.substr(candidate->start(), candidate->end() - candidate->start())) == code;
+      bool hit = false;
+      if (candidate->end() > candidate->start() && candidate->end() <= input.size()) {
+        const auto cand_code = sentence_block::NormalizeCode(
+            input.substr(candidate->start(), candidate->end() - candidate->start()));
+        hit = (cand_code == code && blocked.count(candidate->text()) > 0) ||
+            (cand_code != code && block_file.Contains(cand_code, candidate->text()));
+      }
       if (!hit) ++others;
       scanned.push_back(candidate);
       flags.push_back(hit);
@@ -402,8 +406,39 @@ class SentenceBlockTranslation : public Translation {
   bool source_at_current_ = false;
 };
 
-// Appended by the engine after every schema's own filters (engine.cc): the emoji limit for every menu, blocked
-// sentences moved down, then the pins of the code when it has any (a pin still wins over a block).
+// 辅助码「逐字筛选」（leading_aux.h）: only dictionary and user words and single characters whose first character fits.
+class LeadingAuxTranslation : public Translation {
+ public:
+  LeadingAuxTranslation(an<Translation> source, const leading_aux::Rule& rule) : source_(std::move(source)), rule_(rule) {
+    Settle();
+  }
+  bool Next() override {
+    if (exhausted()) return false;
+    source_->Next();
+    Settle();
+    return !exhausted();
+  }
+  an<Candidate> Peek() override { return exhausted() ? nullptr : source_->Peek(); }
+
+ private:
+  bool Keeps(const an<Candidate>& candidate) const {
+    if (!candidate || candidate->type() == "cyime_mixed" || ComposedSentence(candidate)) return false;
+    if (rule_.Allows(candidate->text())) return true;
+    // Traditional output shows 體 for the word 体 the tables list.
+    const auto genuine = Candidate::GetGenuineCandidate(candidate);
+    return genuine && rule_.Allows(genuine->text());
+  }
+  // Stays on the next candidate kept, so the source moves on only after the menu has taken it (see ExtraLimitTranslation).
+  void Settle() {
+    while (!source_->exhausted() && !Keeps(source_->Peek())) source_->Next();
+    if (source_->exhausted()) set_exhausted(true);
+  }
+  an<Translation> source_;
+  const leading_aux::Rule rule_;
+};
+
+// Appended by the engine after every schema's own filters (engine.cc): 辅助码「逐字筛选」 while it is typed, the emoji
+// limit for every menu, blocked sentences moved down, then the pins of the code when it has any (a pin still wins over a block).
 class PinFilter : public Filter {
  public:
   explicit PinFilter(const Ticket& ticket) : Filter(ticket) {}
@@ -411,20 +446,31 @@ class PinFilter : public Filter {
   bool AppliesToSegment(Segment* segment) override {
     pinned_.clear();
     blocked_.clear();
+    has_blocks_ = false;
     input_.clear();
     code_.clear();
+    leading_ = false;
     if (!engine_ || !segment || !engine_->context()) return false;
     const auto& input = engine_->context()->composition().input();
+    if (const auto& aux = engine_->context()->get_property("cyime_aux"); !aux.empty()) {
+      leading_rule_.Read(aux);
+      leading_ = leading_rule_.Holds(engine_->context()->input());
+    }
     if (segment->end > segment->start && segment->end <= input.size()) {
       const auto code = NormalizeCode(input.substr(segment->start, segment->end - segment->start));
       pinned_ = PinsOf(code);
-      blocked_ = block_file.For(code);
-      if (!blocked_.empty()) { input_ = input; code_ = code; }
+      has_blocks_ = block_file.HasAny();
+      if (has_blocks_) {
+        blocked_ = block_file.For(code);
+        input_ = input;
+        code_ = code;
+      }
     }
     return true;
   }
   an<Translation> Apply(an<Translation> translation, CandidateList*) override {
     if (!translation) return translation;
+    if (leading_) translation = New<LeadingAuxTranslation>(translation, leading_rule_);
     std::set<std::string> texts;
     bool pinned_emoji = false;
     for (const auto& pin : pinned_) {
@@ -432,7 +478,7 @@ class PinFilter : public Filter {
       pinned_emoji = pinned_emoji || emoji_limit::IsEmoji(pin.text);
     }
     translation = New<ExtraLimitTranslation>(translation, std::move(texts), pinned_emoji);
-    if (!blocked_.empty()) translation = New<SentenceBlockTranslation>(translation, input_, code_, blocked_);
+    if (has_blocks_) translation = New<SentenceBlockTranslation>(translation, input_, code_, blocked_);
     if (pinned_.empty()) return translation;
     return New<PinTranslation>(translation, pinned_);
   }
@@ -440,8 +486,11 @@ class PinFilter : public Filter {
  private:
   std::vector<detail::Placed> pinned_;
   std::set<std::string> blocked_;
+  bool has_blocks_ = false;
   std::string input_;
   std::string code_;
+  leading_aux::Rule leading_rule_;
+  bool leading_ = false;
 };
 
 // Adds, moves (place changed) or removes the pin of `text` for `code` and saves. `place` -1 removes.
@@ -513,6 +562,8 @@ std::string ActiveCode(Context* context) {
   if (segment.end <= segment.start || segment.end > input.size()) return {};
   return NormalizeCode(input.substr(segment.start, segment.end - segment.start));
 }
+
+bool Blocked(Context* context, const std::string& text) { return block_file.Contains(ActiveCode(context), text); }
 
 std::vector<std::string> Pinned(const std::string& code) {
   std::vector<std::string> texts;
