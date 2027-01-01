@@ -72,9 +72,22 @@ jobs:
             
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
-        
+
+      # 上游 test.yml 同款：Robolectric 每次要从 Maven Central 下约 200 MB 的安卓运行环境，
+      # 被限流（HTTP 429）时一千多项测试一起失败（01-01 run#107：1536 failures，Caused by IOException）。
+      # 下过一次就留着；第一次从 Google 的 Maven Central 镜像下。
+      - name: Cache Robolectric runtimes
+        uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('app/build.gradle.kts') }}
+          restore-keys: |
+            robolectric-
+
       - name: Run Unit Tests
         timeout-minutes: 120
+        env:
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.id=central-mirror -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2
         run: |
           set -o pipefail
           ./gradlew :app:testDebugUnitTest :plugin-core:testDebugUnitTest --no-daemon 2>&1 | tee /tmp/unit-tests.log
